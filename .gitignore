@@ -1,0 +1,5 @@
+chesscoach
+chesscoach-gui
+tests/bin/
+*.o
+dist/
