@@ -77,7 +77,7 @@ arch)
 	tar -C "$W" -czf "$W/chesscoach-$V.tar.gz" "chesscoach-$V"
 	rm -rf "$W/chesscoach-$V"
 	sed "s/^pkgver=.*/pkgver=$V/" packaging/arch/PKGBUILD > "$W/PKGBUILD"
-	(cd "$W" && PKGEXT=.pkg.tar.zst makepkg --force ${MAKEPKG_FLAGS:-})
+	(cd "$W" && PKGEXT=.pkg.tar.zst makepkg --force ${MAKEPKG_FLAGS:---syncdeps})
 	cp "$W"/*.pkg.tar.zst dist/
 	;;
 *)

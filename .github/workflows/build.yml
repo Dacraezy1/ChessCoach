@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# a newer push to the same branch or tag replaces the run that is still going
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ubuntu:
     name: Ubuntu (tests, deb, tar.gz, AppImage)
@@ -53,6 +58,9 @@ jobs:
     steps:
       - run: pacman -Syu --noconfirm --needed base-devel git qt6-base pkgconf
       - uses: actions/checkout@v7
+      - name: Install the PKGBUILD dependencies
+        # makepkg runs without root, so everything it needs has to be installed first
+        run: bash -c 'source packaging/arch/PKGBUILD && pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}"'
       - name: makepkg (as an unprivileged user)
         run: |
           useradd -m builder
