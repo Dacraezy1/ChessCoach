@@ -3,14 +3,11 @@
 #pragma once
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
-#include <sys/stat.h>
-#ifdef _WIN32
-#include <direct.h>
-#endif
 
 #include "coach.hpp"
 
@@ -24,6 +21,7 @@ struct GameRecord {
 	int counts[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}; // Brilliant Great Best Excellent Good Book Inaccuracy Mistake Blunder
 	int moves = 0;
 	std::map<std::string, int> themes; // theme id -> number of mistakes
+	std::string id;                    // hash of the moves; empty in files from older versions
 };
 inline int clsIndex(const std::string &c) {
 	static const char *N[] = {"Brilliant", "Great", "Best", "Excellent", "Good", "Book", "Inaccuracy", "Mistake", "Blunder"};
@@ -33,6 +31,8 @@ inline int clsIndex(const std::string &c) {
 }
 struct PuzzleStat { int attempts = 0, solved = 0, fails = 0; long last = 0; };
 struct QuizRecord { long ts = 0; std::string kind; int score = 0, total = 0; };
+
+struct Mastery { int best = 0; long last = 0; }; // best score (percent) for one graded activity
 
 struct Weakness { std::string theme; double weight; int count; };
 struct Recommendation { std::string title, detail, action, arg; }; // action: "lesson", "puzzles", "quiz", "play", "review"
@@ -44,21 +44,22 @@ struct Progress {
 	std::set<std::string> lessonsDone;
 	std::vector<QuizRecord> quizzes;
 	int puzzleRating = 1000, streak = 0, bestStreak = 0, level = 0; // level: 0 beginner 1 intermediate 2 advanced
+	std::map<std::string, Mastery> mastery; // "lesson#page" or "drill:id"
+	std::vector<std::string> unknown;       // lines written by a newer version, kept as they are
 	std::string path;
 	bool dirty = false;
+	bool recovered = false; // the last load() had to fall back to the backup copy
 
 	static std::string defaultPath() {
 		#ifdef _WIN32
 		const char *xdg = getenv("APPDATA"), *home = getenv("USERPROFILE");
-		auto makeDir = [](const char *d) { _mkdir(d); };
 #else
 		const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-		auto makeDir = [](const char *d) { mkdir(d, 0755); };
 #endif
 		std::string dir = xdg && *xdg ? std::string(xdg) : (home ? std::string(home) + "/.local/share" : std::string("."));
-		makeDir(dir.c_str());
 		dir += "/chesscoach";
-		makeDir(dir.c_str());
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
 		return dir + "/progress.txt";
 	}
 	static std::string clean(std::string s) {
@@ -73,9 +74,33 @@ struct Progress {
 		return v;
 	}
 
+	// A usable progress file always starts with the "rating" line that save() writes first.
+	static bool looksValid(const std::string &p) {
+		std::ifstream f(p);
+		std::string line;
+		return f && std::getline(f, line) && line.rfind("rating\t", 0) == 0;
+	}
+	static bool copyOver(const std::string &from, const std::string &to) {
+#ifdef _WIN32
+		// MinGW's std::filesystem cannot overwrite an existing file
+		return CopyFileA(from.c_str(), to.c_str(), FALSE) != 0;
+#else
+		std::error_code ec;
+		return std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, ec);
+#endif
+	}
+	// Loads `p`; if it is missing or damaged, the backup of the previous save is used instead.
 	bool load(const std::string &p) {
 		path = p;
-		std::ifstream f(p);
+		recovered = false;
+		std::string from = p;
+		if (!looksValid(p) && looksValid(p + ".bak")) {
+			std::error_code ec;
+			if (std::filesystem::exists(p, ec)) copyOver(p, p + ".damaged");
+			from = p + ".bak";
+			recovered = true;
+		}
+		std::ifstream f(from);
 		if (!f) return false;
 		std::string line;
 		while (std::getline(f, line)) {
@@ -95,8 +120,11 @@ struct Progress {
 					for (int i = 0; i < 9; i++) g.counts[i] = std::stoi(t[9 + i]);
 					for (int i = 0; i < 3; i++) g.accPhase[i] = std::stod(t[18 + i]);
 					for (auto &kv : split(t[21], ',')) { auto p2 = split(kv, '='); if (p2.size() == 2 && !p2[0].empty()) g.themes[p2[0]] = std::stoi(p2[1]); }
+					if (t.size() >= 23) g.id = t[22];
 					games.push_back(g);
 				}
+				else if (t[0] == "mastery" && t.size() >= 4) { Mastery m; m.best = std::stoi(t[2]); m.last = std::stol(t[3]); mastery[t[1]] = m; }
+				else if (t[0] != "rating" && t[0] != "level" && !t[0].empty()) unknown.push_back(line);
 			} catch (...) { /* skip a damaged line */ }
 		}
 		return true;
@@ -120,18 +148,33 @@ struct Progress {
 				f << "\t";
 				bool first = true;
 				for (auto &kv : g.themes) { f << (first ? "" : ",") << kv.first << "=" << kv.second; first = false; }
-				f << "\n";
+				f << "\t" << g.id << "\n";
 			}
+			for (auto &kv : mastery) f << "mastery\t" << kv.first << "\t" << kv.second.best << "\t" << kv.second.last << "\n";
+			for (auto &u : unknown) f << u << "\n";
+			f.flush();
+			if (!f) return false; // disk full etc.: keep the previous file
 		}
-		dirty = false;
-		return std::rename(tmp.c_str(), path.c_str()) == 0;
+		if (looksValid(path)) copyOver(path, path + ".bak");
+#ifdef _WIN32
+		// std::rename cannot replace an existing file on Windows
+		bool ok = MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+		bool ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+		if (ok) dirty = false;
+		return ok;
 	}
 
 	// ---- recording
 	void recordGame(const GameRecord &g) {
 		// the same game reviewed again replaces the earlier record
-		for (auto &x : games)
-			if (x.white == g.white && x.black == g.black && x.moves == g.moves && x.result == g.result && x.userColor == g.userColor && x.opening == g.opening) { x = g; x.ts = g.ts; dirty = true; return; }
+		for (auto &x : games) {
+			bool same = !x.id.empty() && !g.id.empty()
+			                ? x.id == g.id && x.userColor == g.userColor
+			                : x.white == g.white && x.black == g.black && x.moves == g.moves && x.result == g.result && x.userColor == g.userColor && x.opening == g.opening;
+			if (same) { x = g; dirty = true; return; }
+		}
 		games.push_back(g);
 		dirty = true;
 	}
@@ -157,6 +200,15 @@ struct Progress {
 		quizzes.push_back(q);
 		dirty = true;
 	}
+
+	// ---- mastery
+	void recordMastery(const std::string &key, int percent) {
+		auto &m = mastery[key];
+		m.best = std::max(m.best, std::max(0, std::min(100, percent)));
+		m.last = (long)std::time(nullptr);
+		dirty = true;
+	}
+	int bestScore(const std::string &key) const { auto it = mastery.find(key); return it == mastery.end() ? -1 : it->second.best; }
 
 	// ---- analysis
 	// Recurring mistake themes, recent games weigh more (each older game counts 12% less).
@@ -244,13 +296,13 @@ inline GameRecord makeGameRecord(const std::vector<Review> &reviews, const std::
 	GameRecord g;
 	g.ts = (long)std::time(nullptr);
 	g.white = white; g.black = black; g.result = result; g.userColor = userColor;
-	double sum = 0, ps[3] = {0, 0, 0};
+	double ps[3] = {0, 0, 0};
 	int n = 0, pn[3] = {0, 0, 0};
 	for (auto &r : reviews) {
 		if (userColor >= 0 && r.mover != userColor) continue;
 		g.counts[clsIndex(r.cls)]++;
 		double a = r.accuracy();
-		sum += a; n++;
+		n++;
 		int ph = phaseOf(r.before);
 		ps[ph] += a; pn[ph]++;
 		if (isBadCls(r.cls) && !r.theme.empty()) g.themes[r.theme]++;
@@ -258,6 +310,9 @@ inline GameRecord makeGameRecord(const std::vector<Review> &reviews, const std::
 		else if (r.book) g.opening = r.openingName;
 	}
 	g.moves = n;
+	unsigned long long h = 1469598103934665603ULL; // FNV-1a over the moves, to recognise a re-reviewed game
+	for (auto &r : reviews) for (char c : r.san + " ") h = (h ^ (unsigned char)c) * 1099511628211ULL;
+	g.id = std::to_string(h);
 	std::vector<const Review *> all;
 	for (auto &r : reviews) all.push_back(&r);
 	if (userColor >= 0) g.accuracy = gameAccuracy(all, userColor);

@@ -1,4 +1,4 @@
-# Chess Coach 2.0
+# Chess Coach 2.4.0
 
 A chess coach that **teaches** instead of just printing engine numbers. It uses Stockfish for analysis and your own
 rules engine for explanations, and every claim it makes (a piece "hangs", a move "sacrifices", a threat exists) is
@@ -12,18 +12,37 @@ Arch Linux, from the AUR: `yay -S stockfish` or `yay -S stockfish-git`
 Debian/Ubuntu: `sudo apt install stockfish` · Fedora: `sudo dnf install stockfish`
 Windows: download from https://stockfishchess.org/download/ and put it, renamed to `stockfish.exe`, next to `chesscoach-gui.exe`.
 
+Stockfish is **not bundled** in any package. The coach looks for it in the path set under Engine -> Settings,
+`$STOCKFISH`, next to the program, `PATH`, and `~/Stockfish/src/stockfish`.
+
 ## Downloads
-The Releases page has `.deb` (Ubuntu 24.04+), `.rpm` (Fedora), AppImage, `.tar.gz`, `.tar.zst` and a Windows 10/11 x64 zip with `chesscoach-gui.exe` (unzip the whole folder).
-The tarballs use your system's Qt 6. Build from source: install `qt6-base` (Arch), then `make && sudo make install`.
-To release: `git tag v2.3.0 && git push origin v2.3.0`.
 
-## AI Coach (Gemini, optional)
+| Package | Target |
+|---|---|
+| Windows zip (`chesscoach-gui.exe`) | Windows 10/11 x64; unzip the whole folder |
+| `.pkg.tar.zst` | Arch Linux x86_64 (`sudo pacman -U file`) |
+| `.deb` | Ubuntu 24.04 or newer, amd64 (newer Debian may work but is not tested) |
+| `.rpm` | Current Fedora x86_64 |
+| AppImage | x86_64 distributions with glibc 2.39 or newer |
+| `.tar.gz` | Binaries using your system's Qt 6 (built on Ubuntu 24.04, needs the same or newer libraries) |
 
-Press **AI Coach** beside the board, or **Explain this move with AI** in a review. Create a free key at
-https://aistudio.google.com/apikey and enter it under **API key / model** (or set `GEMINI_API_KEY`). The saved key is plain
-text in the app's config file, readable only by you. Default model `gemini-3.8-flash`, falling back to
-`gemini-3.5-flash-lite` when rate limited. Positions and questions go to Google, and free-tier data may be used to improve
-its products. Stockfish supplies the facts; the AI wording can still be wrong, so trust the engine lines if they differ.
+ARM and macOS builds are not provided.
+
+## Releasing
+
+The version lives in `version.hpp` (the workflow refuses a tag that does not match it).
+`git tag v2.4.0 && git push origin v2.4.0` builds, tests and publishes every package above.
+Local packaging: `scripts/package.sh deb|tar|rpm|arch` and `scripts/appimage.sh`.
+
+## New in 2.4
+
+* **Plain-language coaching**: each move gets a short verdict, what happened, what to play instead and one thing to
+  remember. "Show the full explanation" opens the detail. Everything runs on your computer: no account, no API key.
+* **Your turn** lesson pages and **mastery**: a lesson is *mastered* when its board, practice and quiz scores average 80%;
+  the Progress tab lists lessons due for review.
+* **Endgame drills**: New game -> Endgame drills.
+* **Resume last game**: every move is saved.
+* `[` and `]` jump between mistakes. Full list in [CHANGELOG.md](CHANGELOG.md).
 
 ## Board drawings
 
@@ -87,11 +106,11 @@ Computed from the drop in your win probability against the engine's best line (s
 
 ## Learning and training
 
-* **Learn**: 25 lessons in three levels (beginner -> advanced), 111 pages. Diagrams you can click to explore, "Play the idea" demonstrations, practice sets and quizzes.
+* **Learn**: 27 lessons in three levels (beginner -> advanced), 125 pages. Diagrams you can click to explore, "Play the idea" demonstrations, "Your turn" positions, practice sets and quizzes.
 * **Train**: 186 puzzles *mined and verified with Stockfish* (unique solutions), adaptive rating, 3-level hints, solution explanations. **My mistakes** turns the errors from your reviewed game into puzzles.
 * **Quiz**: concept questions and questions generated from positions (best move, which tactic, free piece, material count).
 * **Ask the Coach**: ask in plain English - *Why was my last move bad? What should I play? What is my opponent threatening? Is Nf3 good? What's the plan? Who is better? What is a fork? Teach me about pins. What should I work on?* Answers come from the actual position, the engine and your history.
-* **Progress**: accuracy trend, puzzle rating, recurring weaknesses (from *your own* games only) and a personalised training plan with one-click links to the matching lessons and puzzles. Stored in `~/.local/share/chesscoach/progress.txt`.
+* **Progress**: accuracy trend, puzzle rating, recurring weaknesses (from *your own* games only) and a personalised training plan with one-click links to the matching lessons and puzzles. Stored in `~/.local/share/chesscoach/progress.txt` (`%APPDATA%\chesscoach` on Windows), with a `.bak` copy of the previous save.
 
 When you open a PGN, the app asks which side you played; games you only analyse are never counted as your weaknesses.
 
@@ -111,7 +130,7 @@ chesscoach progress
 `knowledge.hpp` glossary & themes - `coach.hpp` classification & explanations - `puzzles*.hpp`, `quiz.hpp`, `lessons.hpp`,
 `progress.hpp`, `ask.hpp` teaching content - `widgets.hpp`, `learn_tabs.hpp`, `gui.cpp` the Qt app - `main.cpp` the CLI -
 `teach.hpp` walkthroughs and concepts - `tree.hpp` variations - `import.hpp` FEN/PGN input -
-`generator.hpp` endless puzzles - `theme.hpp` look - `tools/` puzzle mining and verification - `tests/` test suite.
+`generator.hpp` endless puzzles - `mastery.hpp` lesson mastery - `drills.hpp` endgame drills - `version.hpp` version - `theme.hpp` look - `tools/` puzzle mining and verification - `tests/` test suite.
 
 ## Honest limits
 

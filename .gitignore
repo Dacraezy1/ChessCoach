@@ -3,3 +3,7 @@ chesscoach-gui
 tests/bin/
 *.o
 dist/
+chesscoach.exe
+chesscoach-gui.exe
+*.AppImage
+*.pkg.tar.zst

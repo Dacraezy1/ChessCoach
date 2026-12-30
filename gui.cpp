@@ -7,22 +7,28 @@
 #include <memory>
 #include <optional>
 
+#include "drills.hpp"
 #include "import.hpp"
 #include "learn_tabs.hpp"
 #include "theme.hpp"
 #include "tree.hpp"
+#include "version.hpp"
 #include "widgets.hpp"
 
 // ============================================================ engine worker
 struct Worker : QObject {
 	std::unique_ptr<Engine> eng;
 	std::map<std::string, Analysis> cache;
+	// how this engine was started, so that it can be restarted after a crash
+	QString path;
+	int threads = 1, hash = 64;
 };
 
 static bool launchEngine(Engine &e, const QString &path, int threads, int hash, std::string &err) {
 	std::vector<std::string> cand;
 	if (!path.isEmpty()) cand.push_back(S(path));
 	if (const char *s = getenv("STOCKFISH")) cand.push_back(s);
+	cand.push_back(S(QCoreApplication::applicationDirPath() + "/stockfish")); // bundled next to the app
 	cand.push_back("stockfish");
 	cand.push_back("/usr/bin/stockfish");
 	cand.push_back("/usr/games/stockfish");
@@ -44,9 +50,19 @@ static bool launchEngine(Engine &e, const QString &path, int threads, int hash, 
 	return false;
 }
 
+// Runs on the worker's thread: replace an engine that has crashed or stopped answering.
+static void revive(Worker *w) {
+	if (!w->eng || w->eng->alive()) return;
+	w->eng->stop();
+	std::string err;
+	try {
+		if (!launchEngine(*w->eng, w->path, w->threads, w->hash, err)) w->eng.reset();
+	} catch (const std::exception &) { w->eng.reset(); }
+	w->cache.clear();
+}
+
 // ============================================================= main window
 #include <sstream>
-#include "ai.hpp"
 
 class MainWindow : public QMainWindow {
   public:
@@ -54,6 +70,8 @@ class MainWindow : public QMainWindow {
 
 	explicit MainWindow(const QString &enginePathOverride) {
 		QSettings st("chesscoach", "chesscoach");
+		st.remove("aiKey"); // versions before 2.4 stored a cloud API key here
+		st.remove("aiModel");
 		enginePath = enginePathOverride.isEmpty() ? st.value("engine").toString() : enginePathOverride;
 		depth = st.value("depth", 15).toInt();
 		threads = st.value("threads", 2).toInt();
@@ -69,8 +87,10 @@ class MainWindow : public QMainWindow {
 		oppT.start();
 		startEngines();
 		resize(1240, 800);
+		restoreGeometry(QSettings("chesscoach", "chesscoach").value("geometry").toByteArray());
 		newGame(Free, WHITE);
 		showWelcome();
+		if (prog.recovered) status->setText("Your progress file was damaged \u2013 the last backup was restored.");
 	}
 	~MainWindow() override {
 		genA = -1;
@@ -105,11 +125,11 @@ class MainWindow : public QMainWindow {
 		cursor = 0;
 		board->flipped = bar->flipped = asSide == BLACK;
 		sync();
+		saveSession();
 		refresh();
 		runFullReview();
 	}
 	void playSanForTest(const std::string &san) { Move m; if (pos[cursor].parseSan(san, m)) applyMove(m, true); }
-	ai::Dock *ai() { return aiDock; }
 	std::string shownFen() const { return pos[cursor].fen(); }
 	std::vector<Move> originalMoves() const { std::vector<Move> v; auto l = tree.mainLine(); for (size_t i = 1; i < l.size(); i++) v.push_back(tree.n[l[i]].m); return v; }
 	bool inVariationNow() const { return !tree.n[line[cursor]].original; }
@@ -119,6 +139,11 @@ class MainWindow : public QMainWindow {
 	void stepFwdForTest() { stepFwd(); }
 	void undoForTest() { undo(); }
 	void importDialogForTest(const QString &text, const QString &shotPath);
+	void drillForTest(int n) { startDrill(n); }
+	void explainForTest() { explainPosition(); }
+	void toggleDetailForTest() { onLink("more:"); }
+	QString panelText() const { return panel->toPlainText(); }
+	void resumeForTest() { resumeSession(); }
 	bool engineReady() const { return coachOk && oppOk; }
 	bool busy() const { return reviewing || engineThinking; }
 	void selfPlay(const std::string &san) { Move m; if (pos.back().parseSan(san, m)) applyMove(m, true); }
@@ -141,7 +166,13 @@ class MainWindow : public QMainWindow {
 	void setLevelForTest(int l) { setLevel((Level)l); }
 
   protected:
-	void closeEvent(QCloseEvent *e) override { genA = -1; prog.save(); QMainWindow::closeEvent(e); }
+	void closeEvent(QCloseEvent *e) override {
+		genA = -1;
+		prog.save();
+		saveSession();
+		QSettings("chesscoach", "chesscoach").setValue("geometry", saveGeometry());
+		QMainWindow::closeEvent(e);
+	}
 	void keyPressEvent(QKeyEvent *e) override {
 		if (e->key() == Qt::Key_F) flipBoard();
 		else QMainWindow::keyPressEvent(e);
@@ -166,7 +197,7 @@ class MainWindow : public QMainWindow {
 	// ------------------------------------------------------------- game state
 	Position start;
 	GameTree tree;          // the whole game including variations - the single source of truth
-	ai::Dock *aiDock = nullptr;
+	bool fullDetail = false; // review panel: short plain answer (default) or everything
 	std::vector<int> line;  // node ids of the line being shown (root first)
 	// copies of the shown line, rebuilt by sync()
 	std::vector<Move> moves;
@@ -179,6 +210,7 @@ class MainWindow : public QMainWindow {
 	std::string result = "*";
 	int cursor = 0;
 	Mode mode = Free;
+	int drill = -1; // index into endgameDrills() while one is being played
 	int human = WHITE;
 	int gen = 0;
 	std::atomic<int> genA{0};
@@ -249,6 +281,14 @@ class MainWindow : public QMainWindow {
 		nm->addAction("Play as White vs Stockfish", [this] { newGame(Play, WHITE); });
 		nm->addAction("Play as Black vs Stockfish", [this] { newGame(Play, BLACK); });
 		nm->addAction("Analysis board (move both sides)", [this] { newGame(Free, WHITE); });
+		nm->addAction("Resume last game", [this] { resumeSession(); });
+		auto *dm = nm->addMenu("Endgame drills");
+		connect(dm, &QMenu::aboutToShow, this, [this, dm] {
+			dm->clear();
+			const auto &ds = endgameDrills();
+			for (int i = 0; i < (int)ds.size(); i++)
+				dm->addAction(QString(prog.bestScore(std::string("drill:") + ds[i].id) >= 100 ? "\u2713 " : "") + ds[i].name, [this, i] { startDrill(i); });
+		});
 		newBtn->setMenu(nm);
 		top->addWidget(newBtn);
 		top->addWidget(mkBtn("Paste FEN / PGN", [this] { importDialog(); }, "Paste a position or a whole game (Ctrl+V)"));
@@ -345,7 +385,7 @@ class MainWindow : public QMainWindow {
 		right->addWidget(banner);
 
 		auto *tools = new QHBoxLayout;
-		tools->addWidget(mkBtn("Ask the coach", [this] { aiDock->ask("Explain the last move and what I should think about now."); }, "A plain-language lesson on this position", true), 1);
+		tools->addWidget(mkBtn("Explain this position", [this] { explainPosition(); }, "What is going on here, in everyday words", true), 1);
 		tools->addWidget(mkBtn("Hint", [this] { hint(); }, "Get a hint (click twice for the move and why)"));
 		auto *more = new QToolButton;
 		more->setText("More \u25BE");
@@ -355,6 +395,8 @@ class MainWindow : public QMainWindow {
 		mm->addAction("Show threats", [this] { showThreats(); });
 		mm->addAction("Game summary", [this] { transient = summaryHtml(); refresh(); });
 		mm->addAction("Practise my mistakes", [this] { retryMistakes(); });
+		mm->addAction("Previous mistake  [", [this] { gotoMistake(-1); });
+		mm->addAction("Next mistake  ]", [this] { gotoMistake(+1); });
 		more->setMenu(mm);
 		tools->addWidget(more);
 		right->addLayout(tools);
@@ -393,14 +435,7 @@ class MainWindow : public QMainWindow {
 		graph = new GraphWidget;
 		graph->onPick = [this](int i) { goTo(i); };
 		right->addWidget(graph);
-		auto *side = new QTabWidget;
-		side->setDocumentMode(true);
-		side->addTab(rightW, "Review");
-		aiDock = new ai::Dock(this);
-		aiDock->setTitleBarWidget(new QWidget);
-		aiDock->setFeatures(QDockWidget::NoDockWidgetFeatures);
-		side->addTab(aiDock, "Coach");
-		split->addWidget(side);
+		split->addWidget(rightW);
 		split->setStretchFactor(0, 3);
 		split->setStretchFactor(1, 2);
 		split->setSizes({760, 460});
@@ -420,8 +455,15 @@ class MainWindow : public QMainWindow {
 		key(Qt::Key_End, [this] { goTo((int)moves.size()); });
 		key(Qt::Key_Escape, [this] { if (previewing) endPreview(); else returnToGame(); });
 		key(QKeySequence::Paste, [this] { importDialog(QApplication::clipboard()->text()); });
+		key(QKeySequence::Undo, [this] { undo(); });
+		key(QKeySequence::Save, [this] { savePgn(false); });
+		key(Qt::Key_BracketLeft, [this] { gotoMistake(-1); });
+		key(Qt::Key_BracketRight, [this] { gotoMistake(+1); });
+		for (int t = 0; t < 6; t++) {
+			auto *sc = new QShortcut(QKeySequence(Qt::CTRL | (Qt::Key)(Qt::Key_1 + t)), this);
+			connect(sc, &QShortcut::activated, this, [this, t] { tabs->setCurrentIndex(t); });
+		}
 
-		aiDock->gather = [this](std::function<void(QString, QString)> cb) { aiFacts(cb); };
 		// menus
 		setAcceptDrops(true);
 		auto *full = new QShortcut(Qt::Key_F11, this);
@@ -441,8 +483,11 @@ class MainWindow : public QMainWindow {
 		em->addAction("Settings\u2026", [this] { settingsDialog(); });
 		auto *hm = menuBar()->addMenu("&Help");
 		hm->addAction("Drawing arrows", [this] { QMessageBox::information(this, "Drawing arrows", "Right-drag: green arrow. Right-click: circle a square.\nShift: red, Ctrl: blue, Alt: yellow (arrows).\nDraw the same one again to remove it; left-click the board clears all."); });
+		hm->addAction("About Chess Coach", [this] {
+			QMessageBox::about(this, "About Chess Coach", QString("<h3>Chess Coach " CHESSCOACH_VERSION "</h3><p>A coach that explains your mistakes. Analysis by Stockfish.</p><p>GPL-3.0-only<br>https://github.com/Dacraezy1/ChessCoach</p>"));
+		});
 		hm->addAction("Keyboard shortcuts", [this] {
-			QMessageBox::information(this, "Shortcuts", "Left / Right: previous / next move\nHome / End: first / last position\nEsc: return to the game (or close a preview)\nCtrl+V: paste a FEN or PGN\nCtrl+O: open a PGN file\nF11: full screen\nDrop a PGN file on the window to load it\nF: flip board\nDrag pieces, or click a piece and then a square.");
+			QMessageBox::information(this, "Shortcuts", "Left / Right: previous / next move\nHome / End: first / last position\nEsc: return to the game (or close a preview)\nCtrl+V: paste a FEN or PGN\nCtrl+O: open a PGN file\nF11: full screen\nDrop a PGN file on the window to load it\nF: flip board\nCtrl+Z: take back  \u2022  Ctrl+S: save PGN\n[ and ]: previous / next mistake\nCtrl+1 to Ctrl+6: switch tabs\nDrag pieces, or click a piece and then a square.");
 		});
 	}
 
@@ -463,15 +508,19 @@ class MainWindow : public QMainWindow {
 		int th = threads, hs = hashMb;
 		post(coachW, [this, path, th, hs] {
 			coachW->eng = std::make_unique<Engine>();
+			coachW->path = path; coachW->threads = th; coachW->hash = hs;
 			std::string err;
-			bool ok = launchEngine(*coachW->eng, path, th, hs, err);
+			bool ok = false;
+			try { ok = launchEngine(*coachW->eng, path, th, hs, err); } catch (const std::exception &e) { err = e.what(); }
 			if (!ok) coachW->eng.reset();
 			post(this, [this, ok, err] { coachOk = ok; engineStarted(ok, Q(err)); });
 		});
 		post(oppW, [this, path, hs] {
 			oppW->eng = std::make_unique<Engine>();
+			oppW->path = path; oppW->threads = 1; oppW->hash = std::min(hs, 64);
 			std::string err;
-			bool ok = launchEngine(*oppW->eng, path, 1, std::min(hs, 64), err);
+			bool ok = false;
+			try { ok = launchEngine(*oppW->eng, path, 1, std::min(hs, 64), err); } catch (const std::exception &e) { err = e.what(); }
 			if (!ok) oppW->eng.reset();
 			post(this, [this, ok] { oppOk = ok; });
 		});
@@ -553,9 +602,15 @@ class MainWindow : public QMainWindow {
 		hintSqv = -1;
 		hintLevel = 0;
 	}
-	bool playOver() const { return tree.n[tree.mainLine().back()].pos.status() != Status::Ongoing; }
+	Status statusAt(int id) const { // includes threefold repetition along the way to this node
+		std::vector<Position> h;
+		for (int i : tree.path(id)) h.push_back(tree.n[i].pos);
+		return gameStatus(h);
+	}
+	bool playOver() const { return statusAt(tree.mainLine().back()) != Status::Ongoing; }
 
 	void resetState(Mode m, int humanColor, const Position &p) {
+		drill = -1;
 		analyseAs = -1;
 		gen++;
 		genA = gen;
@@ -576,19 +631,32 @@ class MainWindow : public QMainWindow {
 		board->flipped = (m == Play && humanColor == BLACK);
 		bar->flipped = board->flipped;
 		sync();
-		post(coachW, [this] { if (coachW->eng) { coachW->cache.clear(); coachW->eng->newGame(); } });
+		post(coachW, [this] {
+			revive(coachW);
+			if (!coachW->eng) return;
+			coachW->cache.clear();
+			try { coachW->eng->newGame(); } catch (const std::exception &) { revive(coachW); }
+		});
 	}
-	void newGame(Mode m, int humanColor) {
-		resetState(m, humanColor, Position());
+	void newGame(Mode m, int humanColor, int drillNo = -1) {
+		Position from;
+		if (drillNo >= 0) from.setFen(endgameDrills()[drillNo].fen);
+		resetState(m, humanColor, from);
+		drill = drillNo;
 		tags["Event"] = m == Play ? "Practice game vs Stockfish" : "Analysis";
 		tags["White"] = (m == Play && humanColor == WHITE) ? "You" : (m == Play ? "Stockfish" : "White");
 		tags["Black"] = (m == Play && humanColor == BLACK) ? "You" : (m == Play ? "Stockfish" : "Black");
 		if (m == Play) {
 			int elo = eloSpin->value();
 			QSettings("chesscoach", "chesscoach").setValue("elo", elo);
-			post(oppW, [this, elo] {
+			bool fullStrength = drill >= 0;
+			post(oppW, [this, elo, fullStrength] {
+				revive(oppW);
 				if (!oppW->eng) return;
-				if (elo >= 1320) {
+				if (fullStrength) { // endgame drills are practised against best defence
+					oppW->eng->option("UCI_LimitStrength", "false");
+					oppW->eng->option("Skill Level", "20");
+				} else if (elo >= 1320) {
 					oppW->eng->option("Skill Level", "20");
 					oppW->eng->option("UCI_LimitStrength", "true");
 					oppW->eng->option("UCI_Elo", std::to_string(std::min(3190, elo)));
@@ -596,12 +664,84 @@ class MainWindow : public QMainWindow {
 					oppW->eng->option("UCI_LimitStrength", "false");
 					oppW->eng->option("Skill Level", std::to_string(std::max(0, std::min(20, (elo - 600) / 40))));
 				}
-				oppW->eng->newGame();
+				try { oppW->eng->newGame(); } catch (const std::exception &) { revive(oppW); }
 			});
 		}
 		refresh();
 		showWelcome();
-		if (m == Play && humanColor == BLACK) requestEngineMove();
+		if (m == Play && from.stm != humanColor) requestEngineMove();
+	}
+	void startDrill(int n) {
+		const Drill &d = endgameDrills()[n];
+		Position p;
+		p.setFen(d.fen);
+		tabs->setCurrentIndex(Services::PlayTab);
+		newGame(Play, p.stm, n);
+		tags["Event"] = std::string("Endgame drill: ") + d.name;
+		transient = QString("<h3>Endgame drill: ") + d.name + "</h3><p><b>Goal:</b> " + d.goal + "</p><p>" + d.tip +
+		            "</p><p>Stockfish defends at full strength. Use <b>Hint</b> or <b>Undo</b> whenever you like.</p>";
+		refresh();
+	}
+	void finishDrill(Status st) {
+		const Drill &d = endgameDrills()[drill];
+		const Position &end = tree.n[tree.mainLine().back()].pos;
+		bool won = st == Status::Checkmate && end.stm != human;
+		bool ok = d.mustWin ? won : st != Status::Checkmate || won;
+		if (ok) { prog.recordMastery(std::string("drill:") + d.id, 100); prog.save(); }
+		QString msg = QString("<h3>") + (ok ? "\u2714 Drill complete" : "Not yet") + "</h3><p>" +
+		              (ok ? QString("Well played: ") + d.name + "." : QString("The goal was: ") + d.goal + " " + d.tip) + "</p>";
+		QTimer::singleShot(100, this, [this, g = gen, msg] { if (g == gen) { transient = msg; refresh(); } });
+	}
+
+	QString sessionPath() const {
+		return QString::fromStdString(Progress::defaultPath()).section('/', 0, -2) + "/session.pgn";
+	}
+	// The game in progress is written after every move so that it survives a crash or an accidental close.
+	void saveSession() {
+		if (tree.mainLine().size() < 2 || drill >= 0) return;
+		QSaveFile f(sessionPath());
+		if (!f.open(QIODevice::WriteOnly)) return;
+		std::string head = std::string("[CCMode \"") + (mode == Play ? "play" : "free") + "\"]\n[CCSide \"" + std::to_string(mySide()) + "\"]\n";
+		f.write(QByteArray::fromStdString(head + pgnText()));
+		f.commit();
+	}
+	void resumeSession() {
+		QFile f(sessionPath());
+		if (!f.open(QIODevice::ReadOnly)) { transient = "<p>There is no saved game to resume.</p>"; refresh(); return; }
+		Game g;
+		std::string err;
+		if (!parsePgn(f.readAll().toStdString(), g, err) || g.moves.empty()) { transient = "<p>The saved game could not be read.</p>"; refresh(); return; }
+		bool play = g.tags["CCMode"] == "play";
+		int side = g.tags["CCSide"] == "1" ? BLACK : g.tags["CCSide"] == "0" ? WHITE : -1;
+		tabs->setCurrentIndex(Services::PlayTab);
+		resetState(play && side >= 0 ? Play : Free, side == BLACK ? BLACK : WHITE, g.start);
+		tags = g.tags;
+		tags.erase("CCMode"); tags.erase("CCSide"); tags.erase("SetUp"); tags.erase("FEN");
+		result = g.result;
+		int at = 0;
+		for (auto &m : g.moves) at = tree.add(at, m);
+		if (mode == Free) { analyseAs = side; tree.locked = true; }
+		line = tree.mainLine();
+		cursor = (int)line.size() - 1;
+		sync();
+		if (mode == Play) { // restore the opponent's strength without clearing the board
+			int elo = eloSpin->value();
+			post(oppW, [this, elo] {
+				if (!oppW->eng) return;
+				oppW->eng->option("UCI_LimitStrength", elo >= 1320 ? "true" : "false");
+				if (elo >= 1320) { oppW->eng->option("Skill Level", "20"); oppW->eng->option("UCI_Elo", std::to_string(std::min(3190, elo))); }
+				else oppW->eng->option("Skill Level", std::to_string(std::max(0, std::min(20, (elo - 600) / 40))));
+			});
+		}
+		transient = "<p>Game restored. " + QString(mode == Play && !playOver() ? "Carry on where you left off." : "Press <b>Review game</b> to analyse it.") + "</p>";
+		refresh();
+		if (mode == Play && !playOver() && pos[cursor].stm != human) requestEngineMove();
+	}
+	// jump to the next (+1) or previous (-1) inaccuracy, mistake or blunder in the shown line
+	void gotoMistake(int dir) {
+		for (int c = cursor + dir; c > 0 && c <= (int)moves.size(); c += dir)
+			if (has[c - 1] && isBadCls(reviews[c - 1].cls)) { goTo(c); return; }
+		status->setText(dir > 0 ? "No later mistakes in this line." : "No earlier mistakes in this line.");
 	}
 	void showWelcome() {
 		transient = mode == Play
@@ -611,6 +751,7 @@ class MainWindow : public QMainWindow {
 		                : "<h3>Analysis board</h3><p>Move pieces for both sides, or press <b>Paste FEN / PGN</b> to bring in a position or a game. "
 		                  "Click any move in the list (or use \u2190 \u2192) to see what the coach thinks of it.</p>"
 		                  "<p>You can try other moves at any point. They are kept as side lines and the original game stays as it was.</p>";
+		if (drill < 0 && QFile::exists(sessionPath())) transient += "<p><a href='resume:0' style='color:#78b7f0'>\u25B6 Resume your last game</a></p>";
 		refresh();
 	}
 	bool userMayMove(int) {
@@ -637,21 +778,25 @@ class MainWindow : public QMainWindow {
 		} else if (line.back() == from) line = tree.lineThrough(line[cursor]); // engine replied while we were looking back
 		sync();
 		const auto &nd = tree.n[id];
-		bool overNow = nd.pos.status() != Status::Ongoing;
+		const Status now = statusAt(id);
+		// a repetition only ends a game being played here; on the analysis board you may carry on
+		bool overNow = now != Status::Ongoing && (now != Status::Repetition || mode == Play);
 		if (nd.original && overNow) {
-			if (nd.pos.status() == Status::Checkmate) result = nd.pos.stm == WHITE ? "0-1" : "1-0";
+			if (now == Status::Checkmate) result = nd.pos.stm == WHITE ? "0-1" : "1-0";
 			else result = "1/2-1/2";
 		}
 		if (coachCheck->isChecked() && (mode == Free || user) && !nd.has) requestReview(id);
 		refresh();
+		if (nd.original) saveSession();
 		if (overNow && nd.original) {
+			if (mode == Play && drill >= 0) finishDrill(now);
 			if (tree.mainLine().size() > 4) QTimer::singleShot(400, this, [this, g = gen] { if (g == gen) runFullReview(); });
 		} else if (mode == Play && nd.pos.stm != human) requestEngineMove();
 	}
 
 	void requestEngineMove() {
 		int tip = tree.mainLine().back();
-		if (mode != Play || tree.n[tip].pos.status() != Status::Ongoing || !oppOk) return;
+		if (mode != Play || statusAt(tip) != Status::Ongoing || !oppOk) return;
 		engineThinking = true;
 		updateStatus();
 		int g = gen, mg = ++moveGen;
@@ -659,6 +804,7 @@ class MainWindow : public QMainWindow {
 		int ms = oppMs;
 		post(oppW, [this, g, mg, tip, fen, ms] {
 			std::string best, err;
+			revive(oppW);
 			try {
 				if (oppW->eng) best = oppW->eng->analyse(fen, 12, ms, 1).best;
 			} catch (std::exception &e) { err = e.what(); }
@@ -689,6 +835,7 @@ class MainWindow : public QMainWindow {
 		}
 		int ply = (int)tree.path(id).size() - 2;
 		post(coachW, [this, g, dp, P, m, id, par, ply, you, lv, ctx] {
+			revive(coachW);
 			if (!coachW->eng || genA != g) return;
 			try {
 				AnalyseFn an = [this](const Position &p, int d, int mpv) { return cached(p, d, mpv); };
@@ -748,7 +895,8 @@ class MainWindow : public QMainWindow {
 		progress->setVisible(true);
 		updateStatus();
 		post(coachW, [this, g, dp, lv, ps, mv, youv, ids] {
-			if (!coachW->eng) return;
+			revive(coachW);
+			if (!coachW->eng) { post(this, [this] { reviewing = false; progress->setVisible(false); status->setText("Stockfish is not running."); }); return; }
 			try {
 				AnalyseFn an = [this](const Position &p, int d, int mpv) { return cached(p, d, mpv); };
 				GameReview gr = reviewGame(
@@ -781,8 +929,9 @@ class MainWindow : public QMainWindow {
 		sv.analyse = [this](const Position &P, int mpv, std::function<void(Analysis)> cb) {
 			int dp = depth;
 			post(coachW, [this, P, mpv, dp, cb] {
-				if (!coachW->eng) return;
+				revive(coachW);
 				Analysis a;
+				if (!coachW->eng) { post(this, [cb, a] { cb(a); }); return; }
 				try { a = cached(P, dp, mpv); } catch (std::exception &) {}
 				post(this, [cb, a] { cb(a); });
 			});
@@ -812,8 +961,8 @@ class MainWindow : public QMainWindow {
 		tabs->addTab(quizT, "Quiz");
 		tabs->addTab(askT, "Ask the Coach");
 		tabs->addTab(progT, "Progress");
-		learnT->startPuzzles = [this](const std::string &t, int n) { trainT->startTheme(t, n); tabs->setCurrentIndex(Services::TrainT); };
-		learnT->startQuiz = [this](const std::string &k, int n) { quizT->begin(k, n); tabs->setCurrentIndex(Services::QuizT); };
+		learnT->startPuzzles = [this](const std::string &t, int n, LearnTab::Graded done) { trainT->startTheme(t, n, done); tabs->setCurrentIndex(Services::TrainT); };
+		learnT->startQuiz = [this](const std::string &k, int n, LearnTab::Graded done) { quizT->begin(k, n, done); tabs->setCurrentIndex(Services::QuizT); };
 		auto openLesson = [this](const std::string &id) { if (id.empty()) { tabs->setCurrentIndex(Services::LearnT); return; } learnT->openLesson(id); tabs->setCurrentIndex(Services::LearnT); };
 		auto openPuzzles = [this](const std::string &t) { trainT->startTheme(t, 5); tabs->setCurrentIndex(Services::TrainT); };
 		askT->openLesson = openLesson;
@@ -879,6 +1028,51 @@ class MainWindow : public QMainWindow {
 	}
 
 	// ------------------------------------------------------------- hint / analyze position
+	// A tour of the position in everyday words, built from the rules engine and the coach's own analysis.
+	void explainPosition() {
+		if (previewing) endPreview();
+		const Position &P = pos[std::min<size_t>(cursor, pos.size() - 1)];
+		const Status st = statusAt(line[cursor]);
+		QString h = "<h3>What is going on here?</h3>";
+		if (st != Status::Ongoing) {
+			h += st == Status::Checkmate ? QString("<p>It is checkmate. The game is over.</p>") : "<p>This is a draw (" + QString(drawReason(st)) + ").</p>";
+			transient = h;
+			refresh();
+			return;
+		}
+		const int me = mode == Play ? human : P.stm;
+		const bool you = mode == Play;
+		const QString who = you ? QString("You") : Q(colorName(me));
+		h += "<p><b>" + Q(colorName(P.stm)) + " to move.</b> ";
+		if (cursor < (int)evalW.size() && evalW[cursor]) {
+			const Score &w = *evalW[cursor];
+			const double wp = me == WHITE ? winPct(w) : 100 - winPct(w);
+			h += who + (you ? " are " : " is ") + Q(chanceWords(wp)) + ".";
+		}
+		const int md = matDiff(P, me);
+		if (md == 0) h += " Both sides have the same material.";
+		else if (md > 0) h += " " + who + (you ? " have " : " has ") + Q(matWords(md)) + " more.";
+		else h += " " + who + (you ? " are " : " is ") + Q(matWords(-md)) + " behind.";
+		h += "</p>";
+		if (P.inCheck()) h += "<p><b>The king is in check.</b> It has to move, something has to block, or the attacker has to be captured.</p>";
+		else {
+			auto th = threatsAgainst(P, P.stm, 3);
+			h += "<p><b>What the other side wants:</b></p>";
+			if (th.empty()) h += "<p>No immediate threat. There is time to improve a piece.</p>";
+			else {
+				h += "<ul>";
+				for (auto &t : th) h += "<li>It " + E(t.text) + ".</li>";
+				h += "</ul>";
+			}
+			QStringList loose;
+			for (int s : loosePieces(P, P.stm)) loose << E(pieceOn(P, s));
+			if (!loose.isEmpty()) h += "<p><b>Look after:</b> the " + loose.join(" and the ") + " can be taken.</p>";
+		}
+		h += "<p><b>Before you move, ask yourself:</b></p><ol><li>Is anything of mine under attack?</li><li>Do I have a check or a capture that wins something?</li><li>If I play my move, what can they do next?</li></ol>";
+		h += "<p style='color:#888'>Want a concrete move? Press <b>Hint</b>.</p>";
+		transient = h;
+		refresh();
+	}
 	void hint() {
 		if (previewing) endPreview();
 		if (mode == Play && (gameOver || pos.back().stm != human || cursor != (int)moves.size())) { transient = "<p>Hints are available on your turn.</p>"; refresh(); return; }
@@ -889,6 +1083,7 @@ class MainWindow : public QMainWindow {
 		transient = "<p><i>Thinking\u2026</i></p>";
 		refresh();
 		post(coachW, [this, g, dp, P, cur, lvl] {
+			revive(coachW);
 			if (!coachW->eng) return;
 			try {
 				Analysis a = cached(P, dp, 1);
@@ -976,6 +1171,7 @@ class MainWindow : public QMainWindow {
 		int back = tree.n[victim].parent;
 		bool wasOriginal = tree.n[victim].original;
 		tree.erase(victim);
+		if (wasOriginal) QTimer::singleShot(0, this, [this] { saveSession(); });
 		moveGen++;
 		engineThinking = false;
 		if (wasOriginal) result = "*";
@@ -1055,9 +1251,10 @@ class MainWindow : public QMainWindow {
 		return out;
 	}
 	void onLink(const QString &l) {
+		if (l.startsWith("resume:")) { resumeSession(); return; }
 		if (l.startsWith("ply:")) { auto m = tree.mainLine(); int i = l.mid(4).toInt() + 1; if (i >= 0 && i < (int)m.size()) goNode(m[i]); return; }
 		if (l.startsWith("node:")) { int id = l.mid(5).toInt(); if (tree.alive(id)) goNode(id); return; }
-		if (l == "ai:") { aiDock->ask("Explain my move: why is it good or bad, and what should I have done?"); return; }
+		if (l == "more:") { fullDetail = !fullDetail; refresh(); return; }
 		if (l == "analyse:") { ensureReviewed(true); refresh(); return; }
 		if (l.startsWith("retry:")) { retryMistakes(); return; }
 		if (l.startsWith("ask:")) { tabs->setCurrentIndex(Services::AskT); return; }
@@ -1087,94 +1284,16 @@ class MainWindow : public QMainWindow {
 		}
 	}
 
-	// ------------------------------------------------------------- facts for the AI coach
-	void aiFacts(std::function<void(QString, QString)> cb) {
-		if (previewing) endPreview();
-		if (!coachOk) { cb("", "Stockfish is not running, so there are no facts to explain. Check Engine - Settings."); return; }
-		if (mode == Play && !gameOver && cursor == (int)moves.size() && pos.back().stm != human) { cb("", "Wait for Stockfish to move, then ask again."); return; }
-		Position P = pos[std::min<size_t>(cursor, pos.size() - 1)];
-		std::ostringstream f;
-		f << "Student level: " << (level == Level::Beginner ? "beginner" : level == Level::Advanced ? "advanced" : "intermediate") << "\n";
-		if (mode == Play) f << "Student plays: " << colorName(human) << "\n";
-		f << "Current position FEN: " << P.fen() << "\n" << colorName(P.stm) << " to move" << (P.inCheck() ? " and is in check" : "") << ".\n";
-		static const char *files = "abcdefgh";
-		for (int c : {WHITE, BLACK}) {
-			f << colorName(c) << " pieces:";
-			for (int q = 0; q < 64; q++) {
-				int r = q / 8, fl = q % 8, pc = P.b[mk(fl, r)];
-				if (pc && (pc > 0) == (c == WHITE)) f << " " << pieceName(typeOf(pc)) << " " << files[fl] << r + 1 << ",";
-			}
-			f << "\n";
-		}
-		if (cursor > 0) {
-			f << "Moves so far:";
-			for (int i = 0; i < cursor; i++) f << " " << (pos[i].stm == WHITE ? std::to_string(pos[i].full) + "." : "") << pos[i].san(moves[i]);
-			f << "\n";
-		}
-		for (int c : {WHITE, BLACK}) {
-			int count[8] = {0}, material = 0; std::string home;
-			for (int q = 0; q < 64; q++) {
-				int r = q / 8, fl = q % 8, pc = P.b[mk(fl, r)];
-				if (!pc || (pc > 0) != (c == WHITE)) continue;
-				static const int worth[] = {0, 1, 3, 3, 5, 9, 0};
-				int t = typeOf(pc);
-				material += worth[t];
-				if (t == 1) count[fl]++;
-				if ((t == 2 || t == 3) && r == (c == WHITE ? 0 : 7)) home += std::string(" ") + files[fl] + std::to_string(r + 1);
-			}
-			f << colorName(c) << " material: " << material << ". Undeveloped minor pieces:" << (home.empty() ? " none" : home) << ". Doubled or isolated pawn files:";
-			for (int i = 0; i < 8; i++)
-				if (count[i] > 1 || (count[i] && (i == 0 || !count[i - 1]) && (i == 7 || !count[i + 1]))) f << " " << files[i];
-			f << "\n";
-		}
-		QString label = "start position";
-		if (cursor > 0) {
-			Position B = pos[cursor - 1];
-			label = Q(std::to_string(B.full) + (B.stm == WHITE ? ". " : "... ") + B.san(moves[cursor - 1]));
-			f << "Last move: " << S(label) << " by " << colorName(B.stm) << "\n";
-			if (has[cursor - 1]) {
-				const Review &r = reviews[cursor - 1];
-				f << "Coach verdict on it: " << r.cls << ". " << r.summary << " " << r.special << "\n";
-				auto add = [&](const char *t, const std::vector<std::string> &v) { for (auto &x : v) f << t << ": " << x << "\n"; };
-				if (!r.openingName.empty()) f << "Opening: " << r.openingName << ". " << r.openingIdea << "\n";
-				if (!r.lesson.empty()) f << "Principle involved: " << r.lesson << "\n";
-				add("Idea behind the played move", r.idea);
-				add("How the better move works", r.betterWalk);
-				add("Why", r.why);
-				add("What happened", r.what);
-				add("Better", r.fix);
-				add("Opponent threatened before the move", r.threatsBefore);
-				add("Opponent threatens after the move", r.threatsAfter);
-				add("Punishment step by step", r.punishWalk);
-				if (!r.isBest && !r.bestSan.empty()) f << "Stronger alternative: " << r.bestSan << ", line: " << pvLine(B, r.bestPv, 8) << "\n";
-			}
-		}
-		if (P.legal().empty()) { cb(label, Q(f.str() + "The game is over here: " + (P.inCheck() ? "checkmate." : "stalemate."))); return; }
-		int g = gen, dp = depth, cur = cursor;
-		post(coachW, [this, g, dp, cur, P, label, head = f.str(), cb] {
-			Analysis a;
-			try { if (coachW->eng) a = cached(P, dp, 3); } catch (std::exception &) {}
-			post(this, [this, g, cur, P, label, head, cb, a] {
-				if (g != gen || cur != cursor) { cb("", "The position changed, ask again."); return; }
-				if (a.lines.empty()) { cb("", "Stockfish could not analyse this position."); return; }
-				std::string f = head + "Evaluation now: " + evalPlain(whitePov(a.lines[0].score, P.stm), P) + "\nStockfish's best continuations for the side to move:\n";
-				for (auto &l : a.lines) f += "- (" + fmtEval(whitePov(l.score, P.stm)) + ", + favours White) " + pvLine(P, l.pv, 8) + "\n";
-				for (auto &t : threatsAgainst(P, P.stm, 3)) f += "Threat against the side to move: the opponent " + t.text + "\n";
-				cb(label, Q(f));
-			});
-		});
-	}
-
 	// ------------------------------------------------------------- rendering
 	QString evalStr(const std::optional<Score> &s) { return s ? Q(fmtEval(*s)) : "?"; }
 
 	void updateStatus() {
 		QString s;
-		Status st = pos[cursor].status();
+		Status st = statusAt(line[cursor]);
 		if (!coachOk && !oppOk) s = "Starting Stockfish\u2026";
 		else if (st != Status::Ongoing)
 			s = st == Status::Checkmate ? "<b>Checkmate</b> \u2013 " + QString(pos[cursor].stm == WHITE ? "Black" : "White") + " wins"
-			                            : "<b>Draw</b> (" + QString(st == Status::Stalemate ? "stalemate" : st == Status::FiftyMove ? "50-move rule" : "insufficient material") + ")";
+			                            : "<b>Draw</b> (" + QString(drawReason(st)) + ")";
 		else if (reviewing) s = "Coach is reviewing the whole game\u2026";
 		else if (mode == Play && !playOver()) s = engineThinking ? "Stockfish is thinking\u2026" : (tree.n[tree.mainLine().back()].pos.stm == human ? "<b>Your move</b>" : "Waiting for Stockfish\u2026");
 		else s = QString::fromStdString(colorName(pos[cursor].stm)) + " to move";
@@ -1374,8 +1493,17 @@ class MainWindow : public QMainWindow {
 		QString h = "<div style='font-size:19px'><b>" + E(moveLabel(r)) + Q(clsSymbol(r.cls)) + "</b> &nbsp;<span style='color:" + col + "'><b>" + Q(r.cls) + "</b></span>";
 		if (r.confirmed) h += " <span style='font-size:11px; color:#8aa'>(verified at greater depth)</span>";
 		h += "</div>";
-		h += "<p><a href='ai:' style='color:#78b7f0'>\u2728 Explain this move with AI</a></p>";
-		if (!r.summary.empty()) h += "<p style='font-size:15px; margin-top:4px'><b>" + E(r.summary) + "</b></p>";
+		h += "<p style='font-size:17px; margin-top:6px'><b>" + E(r.headline) + "</b></p>";
+		h += "<p style='font-size:15px'>" + E(r.happened) + "</p>";
+		if (!r.instead.empty()) h += cssBox("#1f3129", "<b style='color:#8cc152'>Play this instead</b><br>" + E(r.instead));
+		if (!r.remember.empty()) h += cssBox("#2b2540", "<b style='color:#b79cf0'>Remember</b><br>" + E(r.remember));
+		if (bad && !r.best.null()) {
+			h += "<p><a href='pbest:" + P_ + "' style='color:#78b7f0'>\u25B6 Show me the better move</a>";
+			if (!r.afterPv.empty()) h += " &nbsp; <a href='pplayed:" + P_ + "' style='color:#e0443a'>\u25B6 Show me what goes wrong</a>";
+			h += "</p><p style='color:#888'>Green arrow: the better move. Red arrow: what was played.</p>";
+		}
+		h += QString("<p><a href='more:' style='color:#9aa5b1'>") + (fullDetail ? "\u25BE Hide the full explanation" : "\u25B8 Show the full explanation") + "</a></p>";
+		if (!fullDetail) return h;
 		if (special && !r.special.empty()) h += cssBox(r.cls == "Brilliant" ? "#12343a" : "#1c2b45", "<b style='color:" + col + "'>" + (r.cls == "Brilliant" ? "\u2728 Why this is brilliant" : "\u2B50 Why this is great") + "</b><br>" + E(r.special));
 		if (r.cls == "Book" && !r.special.empty()) h += cssBox("#33291c", "<b style='color:#c8a46e'>\U0001F4D6 Opening theory</b><br>" + E(r.special) + (r.openingIdea.empty() ? "" : "<br>" + E(r.openingIdea)));
 		// the opponent had just erred and this move did not punish it
@@ -1396,19 +1524,17 @@ class MainWindow : public QMainWindow {
 			for (auto &l : v) h += "<li>" + E(l) + "</li>";
 			h += "</ul>";
 		};
-		head(bad ? "1. Why your move is a problem" : "1. Why your move is good", bad ? "#ef8a17" : "#6cbf3c");
+		head(bad ? "Why this move is a problem" : "Why this move is good", bad ? "#ef8a17" : "#6cbf3c");
 		list(r.why);
 		if (!bad) list(r.idea);
-		head("2. What you missed", "#e6b800");
-		if (!r.what.empty()) list(r.what);
-		else h += "<p>Nothing important.</p>";
-		head("3. The better move", "#6cbf3c");
+		if (!r.what.empty()) { head("What happened on the board", "#e6b800"); list(r.what); }
+		head("About the better move", "#6cbf3c");
 		if (!r.isBest && r.drop >= 2 && !r.bestSan.empty()) h += "<p style='font-size:17px'><b>" + E(r.bestSan) + "</b></p>";
 		else h += "<p>You found it, or something practically as good.</p>";
 		list(r.fix);
 if (!r.threatsAfter.empty() && ply + 1 <= (int)moves.size())
 			h += "<p style='color:#e6b800'>\u26A0 <b>Watch out next:</b> after this move the opponent " + E(r.threatsAfter[0]) + ".</p>";
-		if (!r.betterWalk.empty() || !r.compare.empty()) head("4. Why the better move works", "#78b7f0");
+		if (!r.betterWalk.empty() || !r.compare.empty()) head("Why the better move works", "#78b7f0");
 		if (bad && !r.compare.empty()) {
 			h += "<p style='margin-bottom:2px'><b>Your move compared with " + E(r.bestSan) + "</b></p><table width='100%' cellspacing='0' cellpadding='4' bgcolor='#232b34'>"
 			     "<tr><td style='color:#8e9ba8'>After the move</td><td style='color:#8e9ba8'>" + E(r.san) + "</td><td style='color:#8e9ba8'>" + E(r.bestSan) + "</td></tr>";
@@ -1423,7 +1549,7 @@ if (!r.threatsAfter.empty() && ply + 1 <= (int)moves.size())
 		};
 		if (bad) walk("How this move gets punished, step by step", r.punishWalk, "#f08a7e");
 		if (bad || r.drop >= 2) walk("The better line, step by step", r.betterWalk, "#8fd07a");
-		head("5. What to learn from this position", "#b79cf0");
+		head("What to learn from this position", "#b79cf0");
 		if (bad && !r.theme.empty()) {
 			Concept k = conceptFor(r.theme);
 			h += cssBox("#1f2d3d", "<b style='color:#78b7f0'>The idea: " + E(k.name) + "</b><br>" + E(k.idea) + "<br><br><b>How to spot it:</b> " + E(k.spot) + "<br><b>Habit to build:</b> " + E(k.habit));
@@ -1441,9 +1567,7 @@ if (!r.threatsAfter.empty() && ply + 1 <= (int)moves.size())
 			h += "</ul>";
 		}
 		if (bad && !r.best.null()) {
-			h += "<p><a href='pbest:" + P_ + "' style='color:#78b7f0'>\u25B6 Preview the better line</a> &nbsp; ";
-			if (!r.afterPv.empty()) h += "<a href='pplayed:" + P_ + "' style='color:#e0443a'>\u25B6 See how the opponent punishes this move</a>";
-			h += "</p><p style='color:#888'>Green arrow = better move, red arrow = what was played. <a href='best:" + P_ + "' style='color:#888'>Show/hide arrows</a></p>";
+			h += "<p><a href='best:" + P_ + "' style='color:#888'>Show/hide arrows</a></p>";
 		} else if (!r.isBest && r.drop >= 2 && !r.bestSan.empty()) h += "<p><a href='pbest:" + P_ + "' style='color:#78b7f0'>\u25B6 Preview the engine's line</a></p>";
 		else if (special && !r.bestPv.empty()) h += "<p><a href='pbest:" + P_ + "' style='color:#78b7f0'>\u25B6 Replay the main line</a></p>";
 		if (!r.openingName.empty() && r.cls != "Book" && (ply < 24))
@@ -1505,7 +1629,7 @@ if (!r.threatsAfter.empty() && ply + 1 <= (int)moves.size())
 			for (size_t k = 0; k < big.size() && k < 4; k++) {
 				const Review &r = reviews[big[k]];
 				h += "<li><a href='ply:" + QString::number(big[k]) + "' style='color:" + clsCol(r.cls).name() + "'>" + E(moveLabel(r)) + Q(clsSymbol(r.cls)) + "</a> \u2013 " +
-				     QString("%1's winning chances fell from %2% to %3%. ").arg(E(nm(r.mover))).arg((int)std::lround(r.wpBest)).arg((int)std::lround(r.wpPlayed)) + E(r.summary) + "</li>";
+				     QString("%1 went from %2 to %3. ").arg(E(nm(r.mover)), Q(chanceWords(r.wpBest)), Q(chanceWords(r.wpPlayed))) + E(r.summary) + "</li>";
 			}
 			h += "</ul>";
 		}
@@ -1713,8 +1837,12 @@ void MainWindow::importDialogForTest(const QString &text, const QString &shotPat
 }
 
 int main(int argc, char **argv) {
+	for (int i = 1; i < argc; i++)
+		if (std::string(argv[i]) == "--version") { std::printf("chesscoach-gui %s\n", CHESSCOACH_VERSION); std::fflush(stdout); return 0; }
 	QApplication app(argc, argv);
 	app.setApplicationName("chesscoach");
+	app.setApplicationVersion(CHESSCOACH_VERSION);
+	app.setDesktopFileName("chesscoach"); // lets Wayland compositors find the icon
 	theme::apply(app);
 
 	QString engine, shot, pgn, selftest;
@@ -1733,20 +1861,6 @@ int main(int argc, char **argv) {
 		t.start();
 		while (!cond() && t.elapsed() < ms) { QCoreApplication::processEvents(QEventLoop::AllEvents, 50); QThread::msleep(20); }
 	};
-	if (selftest == "ai" && !shot.isEmpty()) { // needs GEMINI_API_KEY; CHESSCOACH_AI_URL points at a test server
-		ai::base = qEnvironmentVariable("CHESSCOACH_AI_URL", ai::base);
-		waitFor([&] { return w.engineReady(); }, 10000);
-		QFile f(pgn);
-		f.open(QIODevice::ReadOnly);
-		w.loadPgnText(QString::fromUtf8(f.readAll()));
-		waitFor([&] { return !w.busy(); }, 120000);
-		w.gotoPly(w.firstBadMove());
-		w.resize(1500, 850);
-		w.ai()->ask("Why is this position bad?");
-		waitFor([&] { return !w.ai()->isBusy(); }, 120000);
-		w.grab().save(shot);
-		return 0;
-	}
 	auto save = [&](const QString &path) {
 		QCoreApplication::processEvents();
 		w.grab().save(path);
@@ -1767,8 +1881,6 @@ int main(int argc, char **argv) {
 	if (selftest == "tabs" && !shot.isEmpty()) {
 		waitFor([&] { return w.engineReady(); }, 10000);
 		w.resize(1300, 820);
-		w.restoreGeometry(QSettings("chesscoach", "chesscoach").value("geometry").toByteArray());
-		QObject::connect(qApp, &QCoreApplication::aboutToQuit, &w, [&w] { QSettings("chesscoach", "chesscoach").setValue("geometry", w.saveGeometry()); });
 		w.learn()->openLesson("b8-forks");
 		w.tabWidget()->setCurrentIndex(1);
 		QCoreApplication::processEvents();
@@ -1885,6 +1997,62 @@ int main(int argc, char **argv) {
 		waitFor([&] { return false; }, 1500);
 		expect(w.moveCount() == 1, "stale engine reply ignored after reset");
 		fprintf(stderr, "navigation selftest: %s\n", fails ? "FAILED" : "ok");
+		return fails ? 1 : 0;
+	}
+	if (selftest == "v24" && !shot.isEmpty()) { // lessons, drills, repetition and session restore
+		waitFor([&] { return w.engineReady(); }, 10000);
+		int fails = 0;
+		auto expect = [&](bool ok, const char *what) { if (!ok) { fails++; fprintf(stderr, "FAIL: %s\n", what); } };
+		w.tabWidget()->setCurrentIndex(Services::LearnT);
+		int challenges = 0;
+		for (auto &l : allLessons())
+			for (int p = 0; p < (int)l.pages.size(); p++) {
+				if (l.pages[p].kind != LPage::Challenge) continue;
+				w.learn()->openLesson(l.id);
+				w.learn()->selfTestPage(p);
+				expect(w.learn()->selfTestChallenge(), "challenge can be solved on the board");
+				challenges++;
+			}
+		w.learn()->openLesson("b8-forks");
+		w.learn()->selfTestPage(2);
+		QCoreApplication::processEvents();
+		w.grab().save(shot + "_learn.png");
+		w.forceNewGame(WHITE);
+		for (const char *m : {"Nf3", "Ng1", "Nf3", "Ng1"}) { // the engine replies freely
+			size_t before = w.moveCount();
+			w.selfPlay(m);
+			waitFor([&] { return w.moveCount() >= before + 2; }, 20000);
+		}
+		w.drillForTest(4); // Black to move: the player takes Black
+		expect(w.moveCount() == 0, "drill starts from its position");
+		w.drillForTest(0);
+		w.selfPlay("Ra5+");
+		waitFor([&] { return w.moveCount() >= 2; }, 20000);
+		expect(w.moveCount() == 2, "drill opponent replies");
+		QCoreApplication::processEvents();
+		w.grab().save(shot + "_drill.png");
+		w.forceNewGame(WHITE);
+		w.selfPlay("d4");
+		waitFor([&] { return w.moveCount() >= 2; }, 20000);
+		std::string fen = w.shownFen();
+		w.drillForTest(1); // drills do not overwrite the saved game
+		w.resumeForTest();
+		expect(w.shownFen() == fen && w.moveCount() == 2, "session resumes");
+		w.tabWidget()->setCurrentIndex(Services::PlayTab);
+		w.loadPgnText("1. e4 e5 2. Qh5 Nc6 3. Qxe5+ Nxe5 0-1", WHITE);
+		waitFor([&] { return !w.busy(); }, 120000);
+		w.gotoPly(5);
+		QCoreApplication::processEvents();
+		expect(w.panelText().contains("Play this instead") && !w.panelText().contains("Why this move is a problem"), "short explanation first");
+		w.grab().save(shot + "_short.png");
+		w.toggleDetailForTest();
+		expect(w.panelText().contains("Why this move is a problem"), "full explanation on request");
+		w.toggleDetailForTest();
+		w.forceNewGame(WHITE);
+		w.explainForTest();
+		expect(w.panelText().contains("What is going on here"), "explain this position");
+		w.grab().save(shot + "_explain.png");
+		fprintf(stderr, "v24 selftest: %d challenges, %s\n", challenges, fails ? "FAILED" : "ok");
 		return fails ? 1 : 0;
 	}
 	if (selftest == "play" && !shot.isEmpty()) {

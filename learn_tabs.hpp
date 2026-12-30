@@ -5,6 +5,7 @@
 
 #include "ask.hpp"
 #include "generator.hpp"
+#include "mastery.hpp"
 #include "quiz.hpp"
 #include "report.hpp"
 #include "widgets.hpp"
@@ -45,8 +46,12 @@ class LearnTab : public QWidget {
 		root->addWidget(list);
 		auto *mid = new QVBoxLayout;
 		board = new BoardWidget;
-		board->canMoveColor = [](int) { return true; };
-		board->onMove = [this](Move m) { cur = cur.after(m); board->setPosition(cur); board->last = m; demoLabel->setText("Free exploration: you played " + Q(m.uci())); board->update(); };
+		board->canMoveColor = [this](int c) { return !challenge() || (!chDone && c == cur.stm && c == chSide); };
+		board->onMove = [this](Move m) {
+			if (challenge()) { challengeMove(m); return; }
+			QString san = Q(cur.san(m));
+			cur = cur.after(m); board->setPosition(cur); board->last = m; demoLabel->setText("Free exploration: you played " + san); board->update();
+		};
 		mid->addWidget(board, 1);
 		demoLabel = new QLabel;
 		demoLabel->setWordWrap(true);
@@ -71,7 +76,7 @@ class LearnTab : public QWidget {
 		connect(list, &QListWidget::currentRowChanged, this, [this](int r) { if (r >= 0 && !building) openLesson(idOfRow(r)); });
 		connect(prev, &QPushButton::clicked, this, [this] { if (page > 0) { page--; showPage(); } });
 		connect(next, &QPushButton::clicked, this, [this] { nextPage(); });
-		connect(play, &QPushButton::clicked, this, [this] { playIdea(); });
+		connect(play, &QPushButton::clicked, this, [this] { if (challenge()) showAnswer(); else playIdea(); });
 		connect(reset, &QPushButton::clicked, this, [this] { resetBoard(); });
 		connect(action, &QPushButton::clicked, this, [this] { startAction(); });
 		rebuildList();
@@ -103,15 +108,88 @@ class LearnTab : public QWidget {
 			rows.push_back("");
 			for (auto &l : allLessons()) {
 				if (l.level != lv) continue;
-				bool done = sv.progress && sv.progress->lessonsDone.count(l.id);
-				list->addItem(QString(done ? "\u2713 " : "   ") + Q(l.title));
+				LessonMastery lm = sv.progress ? lessonMastery(*sv.progress, l) : LessonMastery{};
+				list->addItem(Q(stageMark(lm.stage)) + Q(l.title) + (lm.reviewDue ? QString("  \u21BB") : QString()));
+				list->item(list->count() - 1)->setToolTip(Q(std::string(stageName(lm.stage))) + (lm.graded ? QString(" (%1%)").arg(lm.score) : QString()) + (lm.reviewDue ? " - review due" : ""));
 				rows.push_back(l.id);
 			}
 		}
+		for (int r = 0; r < list->count(); r++) if (lesson && idOfRow(r) == lesson->id) list->setCurrentRow(r);
 		building = false;
+	}
+	// test hooks
+	void selfTestPage(int p) { if (lesson && p >= 0 && p < (int)lesson->pages.size()) { page = p; showPage(); } }
+	bool selfTestChallenge() {
+		if (!challenge()) return false;
+		while (!chDone) { Move m; if (!findLegal(cur, pg().sol[chStep], m)) return false; challengeMove(m); }
+		return true;
 	}
 
   private:
+	size_t chStep = 0;
+	int chWrong = 0, chSide = WHITE;
+	bool chDone = false;
+
+	bool challenge() const { return lesson && pg().kind == LPage::Challenge; }
+	void finishChallenge(bool shown) {
+		chDone = true;
+		int score = shown ? 0 : chWrong == 0 ? 100 : chWrong == 1 ? 60 : 30;
+		if (sv.progress) { sv.progress->recordMastery(pageKey(lesson->id, page), score); if (sv.save) sv.save(); }
+		rebuildList();
+		updatePageLabel();
+	}
+	void challengeMove(Move m) {
+		const LPage &p = pg();
+		if (chDone || chStep >= p.sol.size()) return;
+		Position after = cur.after(m);
+		bool last = chStep + 1 >= p.sol.size();
+		bool mates = last && after.inCheck() && after.legal().empty(); // any mate counts
+		QString san = Q(cur.san(m)).toHtmlEscaped();
+		if (m.uci() != p.sol[chStep] && !mates) {
+			chWrong++;
+			board->setPosition(cur);
+			demoLabel->setText("<span style='color:#e0443a'><b>" + san + " is not the move this exercise is looking for.</b></span> " +
+			                   (chWrong >= 2 ? Q(p.hint) : QString("Try again.")));
+			board->update();
+			return;
+		}
+		cur = after;
+		chStep++;
+		board->last = m;
+		if (chStep < p.sol.size()) {
+			Move r;
+			if (findLegal(cur, p.sol[chStep], r)) { cur = cur.after(r); board->last = r; chStep++; }
+		}
+		board->setPosition(cur);
+		board->update();
+		if (chStep >= p.sol.size()) {
+			demoLabel->setText("<span style='color:#6cbf3c'><b>\u2714 Well done!</b></span> " + Q(p.why));
+			finishChallenge(false);
+		} else demoLabel->setText("<span style='color:#6cbf3c'><b>\u2714 " + san + "</b></span> - now find your next move.");
+	}
+	void showAnswer() {
+		const LPage &p = pg();
+		if (chDone) { resetBoard(); return; }
+		QStringList line;
+		Position q = cur;
+		for (size_t i = chStep; i < p.sol.size(); i++) { Move m; if (!findLegal(q, p.sol[i], m)) break; line << Q(q.san(m)); q = q.after(m); }
+		Move first;
+		if (chStep < p.sol.size() && findLegal(cur, p.sol[chStep], first)) board->arrows = {{first.from, first.to, QColor("#2f9e44")}};
+		board->update();
+		demoLabel->setText("Answer: <b>" + line.join(" ").toHtmlEscaped() + "</b>. " + Q(p.why) + " Press Reset board to try it yourself.");
+		finishChallenge(true);
+		play->setText("Reset board");
+	}
+	void updatePageLabel() {
+		QString s = QString("Page %1 of %2").arg(page + 1).arg(lesson->pages.size());
+		if (sv.progress) {
+			LessonMastery lm = lessonMastery(*sv.progress, *lesson);
+			if (lm.graded) s += QString("  \u2022  mastery %1% (%2), %3 of %4 activities tried").arg(lm.score).arg(stageName(lm.stage)).arg(lm.done).arg(lm.graded);
+			int best = sv.progress->bestScore(pageKey(lesson->id, page));
+			if (best >= 0) s += QString("  \u2022  best here %1%").arg(best);
+		}
+		pageLabel->setText(s);
+	}
 	QListWidget *list;
 	BoardWidget *board;
 	QTextBrowser *text;
@@ -136,7 +214,19 @@ class LearnTab : public QWidget {
 		board->marks.clear();
 		for (auto &a : pg().arrows) board->arrows.push_back({sqFromName(a.substr(0, 2)), sqFromName(a.substr(2, 2)), QColor("#2f9e44")});
 		for (auto &m : pg().marks) board->marks.push_back(sqFromName(m));
-		demoLabel->setText(pg().demo.empty() ? "Click a piece to see where it can move." : "Press 'Play the idea' to step through the demonstration.");
+		chStep = 0;
+		chWrong = 0;
+		chDone = false;
+		chSide = cur.stm;
+		board->flipped = challenge() && cur.stm == BLACK;
+		demoLabel->setTextFormat(Qt::RichText);
+		if (challenge()) {
+			demoLabel->setText("<b>Your turn.</b> Make the move on the board.");
+			play->setText("Show answer");
+		} else {
+			demoLabel->setText(pg().demo.empty() ? "Click a piece to see where it can move." : "Press 'Play the idea' to step through the demonstration.");
+			play->setText("\u25B6 Play the idea");
+		}
 		board->update();
 	}
 	void showPage() {
@@ -149,12 +239,12 @@ class LearnTab : public QWidget {
 			// nothing extra: the explanation is already level-neutral
 		}
 		text->setHtml(html(h));
-		pageLabel->setText(QString("Page %1 of %2").arg(page + 1).arg(lesson->pages.size()));
+		updatePageLabel();
 		prev->setEnabled(page > 0);
 		bool last = page + 1 == (int)lesson->pages.size();
 		next->setText(last ? "Finish lesson \u2713" : "Next \u25B6");
-		play->setVisible(p.kind == LPage::Text && !p.demo.empty());
-		action->setVisible(p.kind != LPage::Text);
+		play->setVisible((p.kind == LPage::Text && !p.demo.empty()) || p.kind == LPage::Challenge);
+		action->setVisible(p.kind == LPage::Practice || p.kind == LPage::Quiz);
 		action->setText(p.kind == LPage::Practice ? "Start practice" : "Start quiz");
 		resetBoard();
 	}
@@ -187,12 +277,21 @@ class LearnTab : public QWidget {
 	}
 	void startAction() {
 		const LPage &p = pg();
-		if (p.kind == LPage::Practice) { if (startPuzzles) startPuzzles(p.theme, p.count); }
-		else if (p.kind == LPage::Quiz) { if (startQuiz) startQuiz(p.theme, p.count); }
+		std::string key = pageKey(lesson->id, page);
+		auto graded = [this, key](int good, int total) {
+			if (total <= 0 || !sv.progress) return;
+			sv.progress->recordMastery(key, 100 * good / total);
+			if (sv.save) sv.save();
+			rebuildList();
+			updatePageLabel();
+		};
+		if (p.kind == LPage::Practice) { if (startPuzzles) startPuzzles(p.theme, p.count, graded); }
+		else if (p.kind == LPage::Quiz) { if (startQuiz) startQuiz(p.theme, p.count, graded); }
 	}
 
   public:
-	std::function<void(const std::string &, int)> startPuzzles, startQuiz;
+	using Graded = std::function<void(int good, int total)>;
+	std::function<void(const std::string &, int, Graded)> startPuzzles, startQuiz;
 };
 
 // =============================================================================== TRAIN
@@ -235,16 +334,19 @@ class TrainTab : public QWidget {
 		nextBtn = new QPushButton("Next puzzle \u25B6");
 		mistakeBtn = new QPushButton("My mistakes");
 		mistakeBtn->setToolTip("Retry positions from your own reviewed games where you went wrong");
-		for (auto *b : {hintBtn, solBtn, nextBtn, mistakeBtn}) { b->setFocusPolicy(Qt::NoFocus); btns->addWidget(b); }
+		missedBtn = new QPushButton("Missed puzzles");
+		missedBtn->setToolTip("Practise the puzzles you have not yet solved cleanly");
+		for (auto *b : {hintBtn, solBtn, nextBtn, mistakeBtn, missedBtn}) { b->setFocusPolicy(Qt::NoFocus); btns->addWidget(b); }
 		right->addLayout(btns);
 		root->addLayout(right, 2);
 		connect(hintBtn, &QPushButton::clicked, this, [this] { giveHint(); });
 		connect(solBtn, &QPushButton::clicked, this, [this] { showSolution(); });
 		connect(nextBtn, &QPushButton::clicked, this, [this] { nextPuzzle(); });
 		connect(mistakeBtn, &QPushButton::clicked, this, [this] { startMistakes(); });
-		connect(themeBox, &QComboBox::activated, this, [this](int) { target = 0; nextPuzzle(); });
+		connect(missedBtn, &QPushButton::clicked, this, [this] { startMissed(); });
+		connect(themeBox, &QComboBox::activated, this, [this](int) { target = 0; onSet = nullptr; queue.clear(); nextPuzzle(); });
 		connect(sourceBox, &QComboBox::activated, this, [this](int i) { setEndless(i == 1); });
-		connect(levelBox, &QComboBox::activated, this, [this](int) { target = 0; queue.clear(); nextPuzzle(); });
+		connect(levelBox, &QComboBox::activated, this, [this](int) { target = 0; onSet = nullptr; queue.clear(); nextPuzzle(); });
 		poll.setInterval(250);
 		connect(&poll, &QTimer::timeout, this, [this] { pollFactory(); });
 		updateRating();
@@ -252,7 +354,11 @@ class TrainTab : public QWidget {
 		                   cssBox("#1f3129", "<b>Before you move:</b> what is the opponent threatening? What are all my checks, captures and threats?") + "<p>Stuck? Use <b>Hint</b> (three levels). After each puzzle the coach explains the idea.</p>"));
 		setBtns(false);
 	}
-	void startTheme(const std::string &theme, int count) {
+	// `graded` (optional) is told how many of the set were solved without mistakes or hints
+	void startTheme(const std::string &theme, int count, std::function<void(int, int)> graded = nullptr) {
+		onSet = graded;
+		cleanDone = 0;
+		if (graded) { sourceBox->setCurrentIndex(0); levelBox->setVisible(false); factory.stop(); }
 		int idx = themeBox->findData(Q(theme));
 		themeBox->setCurrentIndex(idx >= 0 ? idx : 0);
 		target = count;
@@ -260,7 +366,26 @@ class TrainTab : public QWidget {
 		queue.clear();
 		nextPuzzle();
 	}
+	void startMissed() {
+		std::vector<Puzzle> q;
+		if (sv.progress)
+			for (auto &kv : sv.progress->puzzles)
+				if (kv.second.fails > 0 && kv.second.solved == 0) if (const Puzzle *p = findPuzzle(kv.first)) q.push_back(*p);
+		if (q.empty()) {
+			active = false;
+			setBtns(false);
+			text->setHtml(html("<h2>Missed puzzles</h2><p>Nothing to repeat. Puzzles you do not solve cleanly are collected here.</p>"));
+			return;
+		}
+		std::shuffle(q.begin(), q.end(), rng);
+		if (q.size() > 10) q.resize(10);
+		onSet = nullptr;
+		sourceBox->setCurrentIndex(0); levelBox->setVisible(false); factory.stop();
+		queue = q; qi = 0; target = (int)queue.size(); done = 0;
+		begin(queue[qi++]);
+	}
 	void startMistakes() {
+		onSet = nullptr;
 		queue = sv.mistakePuzzles ? sv.mistakePuzzles() : std::vector<Puzzle>{};
 		qi = 0;
 		if (queue.empty()) {
@@ -277,6 +402,7 @@ class TrainTab : public QWidget {
 		levelBox->setVisible(on);
 		if (difficulty >= 0) levelBox->setCurrentIndex(difficulty);
 		target = 0;
+		onSet = nullptr;
 		queue.clear();
 		if (!on) { poll.stop(); factory.stop(); }
 		nextPuzzle();
@@ -296,7 +422,9 @@ class TrainTab : public QWidget {
 	PuzzleFactory factory;
 	QTimer poll;
 	QLabel *ratingLabel;
-	QPushButton *hintBtn, *solBtn, *nextBtn, *mistakeBtn;
+	QPushButton *hintBtn, *solBtn, *nextBtn, *mistakeBtn, *missedBtn;
+	std::function<void(int, int)> onSet;
+	int cleanDone = 0;
 	PuzzleSession sess;
 	std::mt19937 rng;
 	std::vector<Puzzle> queue;
@@ -400,7 +528,12 @@ class TrainTab : public QWidget {
 			if (sv.save) sv.save();
 		}
 		done++;
-		if (target > 0 && done >= target) feedback += "<p><b>Practice set complete (" + QString::number(target) + ").</b></p>";
+		if (clean && sess.hints == 0) cleanDone++;
+		if (target > 0 && done >= target) {
+			feedback += "<p><b>Practice set complete (" + QString::number(target) + ").</b></p>";
+			if (onSet) { auto f = onSet; onSet = nullptr; f(cleanDone, target); }
+			target = 0;
+		}
 	}
 	void onUserMove(Move m) {
 		if (!active || pending) return;
@@ -440,10 +573,17 @@ class TrainTab : public QWidget {
 			render();
 			int g = gen;
 			sv.analyse(before, 1, [this, g, before, m](Analysis b) {
-				if (g != gen) return;
+				if (g != gen || sess.solved) return;
 				sv.analyse(before.after(m), 1, [this, g, before, m, b](Analysis a) {
-					if (g != gen) return;
+					if (g != gen || sess.solved) return;
 					pending = false;
+					bool terminal = before.after(m).legal().empty();
+					if (b.lines.empty() || (a.lines.empty() && !terminal)) {
+						feedback = "<p style='color:#e6b800'>The engine could not check that move. Try again.</p>";
+						board->setPosition(before);
+						render();
+						return;
+					}
 					double wb = b.lines.empty() ? 50 : winPct(b.lines[0].score);
 					double wp = a.lines.empty() ? 50 : winPct(a.lines[0].score.neg());
 					if (before.after(m).legal().empty()) wp = before.after(m).inCheck() ? 100 : 50;
@@ -547,10 +687,13 @@ class QuizTab : public QWidget {
 		right->addWidget(nextBtn);
 		root->addLayout(right, 2);
 		connect(start, &QPushButton::clicked, this, [this] { begin(S(kind->currentData().toString()), 10); });
-		connect(nextBtn, &QPushButton::clicked, this, [this] { advance(); });
+		connect(nextBtn, &QPushButton::clicked, this, [this] { if (i >= qs.size() && !missed.empty()) retryMissed(); else advance(); });
 		idle();
 	}
-	void begin(const std::string &k, int count) {
+	void begin(const std::string &k, int count, std::function<void(int, int)> graded = nullptr) {
+		onDone = graded;
+		missed.clear();
+		retrying = false;
 		int lvl = sv.progress ? sv.progress->level : 0;
 		int idx = kind->findData(Q(k == "positions" ? "tactics" : k));
 		if (idx >= 0) kind->setCurrentIndex(idx);
@@ -562,7 +705,19 @@ class QuizTab : public QWidget {
 		show();
 	}
 
+	void retryMissed() {
+		qs = missed;
+		missed.clear();
+		retrying = true;
+		i = 0;
+		score = 0;
+		show();
+	}
+
   private:
+	std::function<void(int, int)> onDone;
+	std::vector<QuizQ> missed;
+	bool retrying = false;
 	BoardWidget *board;
 	QTextBrowser *text;
 	QComboBox *kind;
@@ -606,6 +761,7 @@ class QuizTab : public QWidget {
 		const QuizQ &q = qs[i];
 		bool ok = k == q.correct;
 		if (ok) score++;
+		else missed.push_back(q);
 		for (size_t j = 0; j < opts.size() && j < q.options.size(); j++) {
 			opts[j]->setEnabled(false);
 			if ((int)j == q.correct) opts[j]->setStyleSheet("text-align:left; padding:6px; background:#2f6f3a; color:white;");
@@ -622,14 +778,22 @@ class QuizTab : public QWidget {
 		nextBtn->setVisible(true);
 	}
 	void advance() {
+		if (i >= qs.size()) return;
 		if (i + 1 < qs.size()) { i++; show(); return; }
-		if (sv.progress) { sv.progress->recordQuiz(kindName, score, (int)qs.size()); if (sv.save) sv.save(); }
+		if (!retrying) { // a second go at missed questions is practice, not a new result
+			if (sv.progress) { sv.progress->recordQuiz(kindName, score, (int)qs.size()); if (sv.save) sv.save(); }
+			if (onDone) { auto f = onDone; onDone = nullptr; f(score, (int)qs.size()); }
+		}
 		for (auto *b : opts) b->setVisible(false);
 		nextBtn->setVisible(false);
 		int pct = (int)std::lround(100.0 * score / qs.size());
 		QString msg = pct >= 80 ? "Excellent! You know this material." : pct >= 50 ? "Good effort. Review the explanations above and try again." : "Keep studying - open the Learn tab and try again afterwards.";
 		text->setHtml(html("<h2>Quiz complete</h2><p style='font-size:18px'>Score: <b>" + QString::number(score) + " / " + QString::number(qs.size()) + "</b> (" + QString::number(pct) + "%)</p><p>" + msg + "</p>"));
 		i = qs.size();
+		if (!missed.empty()) {
+			nextBtn->setText(QString("Retry the %1 you missed").arg(missed.size()));
+			nextBtn->setVisible(true);
+		}
 	}
 };
 
@@ -833,10 +997,20 @@ class ProgressTab : public QWidget {
 		card("Accuracy (last 5)", a5 >= 0 ? QString::number(a5, 'f', 0) + "%" : "-");
 		card("Puzzle rating", QString::number(p->puzzleRating));
 		card("Puzzles solved", QString::number(solved));
+		int mastered = 0;
+		QStringList due;
+		for (auto &l : allLessons()) {
+			LessonMastery lm = lessonMastery(*p, l);
+			mastered += lm.stage == Stage::Mastered;
+			if (lm.reviewDue && due.size() < 5) due << "<a href='lesson:" + Q(l.id) + "' style='color:#4aa3ff'>" + Q(l.title).toHtmlEscaped() + "</a>";
+		}
 		card("Lessons", QString::number(p->lessonsDone.size()) + "/" + QString::number(allLessons().size()));
+		card("Mastered", QString::number(mastered));
 		card("Quiz average", qt ? QString::number(100 * qs / qt) + "%" : "-");
 		h += "</tr></table>";
 		if (a5 >= 0 && a0 >= 0) h += QString("<p>Trend: last 5 games %1%, the 5 before %2% - %3.</p>").arg((int)a5).arg((int)a0).arg(a5 > a0 + 1 ? "<span style='color:#6cbf3c'>improving</span>" : a5 < a0 - 1 ? "<span style='color:#e6b800'>slipping a little</span>" : "steady");
+		if (!due.isEmpty()) h += "<p><b>Due for review:</b> " + due.join(" \u2022 ") + "</p>";
+		if (p->recovered) h += "<p style='color:#e6b800'>The progress file was damaged, so the last backup was loaded.</p>";
 		int sug = p->suggestedLevel();
 		if (p->games.size() >= 3 && sug != p->level) h += QString("<p>Your recent accuracy suggests the <b>%1</b> level for explanations (change it in the toolbar).</p>").arg(levelName((Level)sug));
 		auto ws = p->weaknesses();

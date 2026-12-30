@@ -12,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 
+#include "version.hpp"
 #include "ask.hpp"
 #include "puzzles.hpp"
 #include "quiz.hpp"
@@ -32,7 +33,7 @@ struct Config {
 	Level level = Level::Beginner;
 };
 
-static const char *VERSION = "2.0";
+static const char *VERSION = CHESSCOACH_VERSION;
 
 static void usage() {
 	std::cout <<
@@ -281,7 +282,9 @@ static int cmdPlay(Config c) {
 	redraw();
 
 	while (!over) {
-		Status st = pos.status();
+		std::vector<Position> history{g.start};
+		for (auto &m : g.moves) history.push_back(history.back().after(m));
+		Status st = history.back().key() == pos.key() ? gameStatus(history) : pos.status();
 		if (st != Status::Ongoing) {
 			over = true;
 			if (st == Status::Checkmate) {
@@ -289,7 +292,7 @@ static int cmdPlay(Config c) {
 				std::cout << ui::bold("Checkmate! ") << colorName(1 - pos.stm) << " wins.\n";
 			} else {
 				g.result = "1/2-1/2";
-				std::cout << ui::bold("Draw ") << "(" << (st == Status::Stalemate ? "stalemate" : st == Status::FiftyMove ? "50-move rule" : "insufficient material") << ").\n";
+				std::cout << ui::bold("Draw ") << "(" << drawReason(st) << ").\n";
 			}
 			break;
 		}
@@ -506,6 +509,14 @@ static int cmdLessons(const std::string &id) {
 		if (p.kind == LPage::Text) {
 			std::cout << htmlToText(p.body) << "\n";
 			if (!p.fen.empty()) { Position pos; if (pos.setFen(p.fen)) printBoard(pos, true); }
+		} else if (p.kind == LPage::Challenge) {
+			Position pos;
+			pos.setFen(p.fen);
+			std::cout << htmlToText(p.body) << "\n";
+			printBoard(pos, pos.stm == WHITE);
+			std::string answer;
+			for (auto &u : p.sol) { Move m; if (!findLegal(pos, u, m)) break; answer += pos.san(m) + " "; pos = pos.after(m); }
+			std::cout << ui::dim("Hint: " + p.hint) << "\nAnswer: " << answer << "\n" << p.why << "\n(Solve it on the board in the GUI to earn mastery.)\n";
 		} else if (p.kind == LPage::Practice) std::cout << "Practice: chesscoach puzzle " << p.theme << "   (" << p.count << " puzzles)\n";
 		else std::cout << "Quiz: use the GUI (Quiz tab) for the interactive version.\n";
 	}
@@ -615,6 +626,7 @@ int main(int argc, char **argv) {
 		else if (a == "--no-color") ui::color = false;
 		else if (a == "--ascii") ui::ascii = true;
 		else if (a == "-h" || a == "--help") { usage(); return 0; }
+		else if (a == "--version") { std::cout << "chesscoach " << CHESSCOACH_VERSION << "\n"; return 0; }
 		else pos.push_back(a);
 	}
 	if (!isatty(1)) ui::color = false;

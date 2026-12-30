@@ -236,7 +236,7 @@ inline std::vector<Threat> threatsAgainst(const Position &P, int victim, size_t 
 			t.kind = "mate";
 			t.gain = 1000;
 			t.target = vk;
-			t.what = "checkmate with " + t.san;
+			t.what = "checkmate with " + t.san + " (" + pieceName(typeOf(Q.b[m.from])) + " to " + sqName(m.to) + ")";
 			t.text = "threatens " + t.what;
 			out.push_back(t);
 			continue;
@@ -248,7 +248,7 @@ inline std::vector<Threat> threatsAgainst(const Position &P, int victim, size_t 
 				t.target = m.to;
 				t.gain = g;
 				bool free = P.attackersOf(m.to, victim).empty();
-				t.what = t.san + ", winning the " + pieceName(ct) + " on " + sqName(m.to) + (free ? " (it is undefended)" : " (it is not protected well enough)");
+				t.what = t.san + ", winning the " + pieceName(ct) + " on " + sqName(m.to) + (free ? " (nothing protects it)" : " (it does not have enough protection)");
 				t.text = "threatens " + t.what;
 				out.push_back(t);
 			}
@@ -454,17 +454,17 @@ inline Feat features(const Position &p, int c) {
 // plain-language comparison: what does the better position have that the played one lacks?
 inline std::vector<std::string> featureReasons(const Feat &B, const Feat &X, const std::string &bestSan, const std::string &san, const Voice &v) {
 	std::vector<std::string> r;
-	bool adv = v.lvl == Level::Advanced;
-	if (B.castled && !X.castled && B.shield >= X.shield) r.push_back("King safety: " + bestSan + " gets " + v.P + " king to safety, while after " + san + " it stays in the centre where it can be attacked.");
-	else if (B.shield - X.shield >= 1) r.push_back("King safety: after " + san + " " + v.P + " pawn shield is thinner (" + std::to_string(X.shield) + " pawns near the king instead of " + std::to_string(B.shield) + ").");
-	if (X.kingAtk - B.kingAtk >= 2) r.push_back("King exposure: after " + san + " the opponent controls " + std::to_string(X.kingAtk) + " squares around " + v.P + " king, versus " + std::to_string(B.kingAtk) + " after " + bestSan + ".");
-	if (B.develop - X.develop >= 1) r.push_back("Development: " + bestSan + " brings another knight or bishop into play" + (adv ? "" : " (" + std::to_string(B.develop) + " developed pieces instead of " + std::to_string(X.develop) + ")") + ".");
-	if (B.mobility - X.mobility >= 4) r.push_back("Piece activity: after " + bestSan + " " + v.P + " pieces have " + std::to_string(B.mobility) + " possible moves, after " + san + " only " + std::to_string(X.mobility) + ". More mobility means more threats and more options.");
-	if (B.center - X.center >= 2) r.push_back("Centre control: after " + san + " " + v.P + " pieces and pawns control fewer of the central squares (d4, e4, d5, e5) than after " + bestSan + ". Pieces aimed at the centre reach both wings quickly.");
-	if (X.doubled > B.doubled) r.push_back("Pawn structure: " + san + " leaves " + v.P + " pawns doubled, which makes them harder to defend and advance.");
-	else if (X.isolated > B.isolated) r.push_back("Pawn structure: " + san + " leaves an isolated pawn that no neighbouring pawn can protect.");
-	if (B.pair && !X.pair) r.push_back("Bishop pair: " + bestSan + " keeps both bishops, a long-term advantage in open positions.");
-	if (B.openRooks - X.openRooks >= 1) r.push_back("Rook activity: " + bestSan + " puts a rook on an open file where it can invade.");
+	if (B.castled && !X.castled && B.shield >= X.shield) r.push_back("Your king: " + bestSan + " gets it to safety. After " + san + " it is still stuck in the middle, where it is easier to attack.");
+	else if (B.shield - X.shield >= 1) r.push_back("The king: " + san + " leaves fewer pawns standing in front of " + v.P + " king to protect it.");
+	if (X.kingAtk - B.kingAtk >= 2) r.push_back("Danger: after " + san + " more squares next to " + v.P + " king are under attack than after " + bestSan + ".");
+	if (B.develop - X.develop >= 1) r.push_back("Getting pieces out: " + bestSan + " brings one more knight or bishop into the game.");
+	if (B.mobility - X.mobility >= 4) r.push_back("Room to move: " + v.P + " pieces have more places to go after " + bestSan + " than after " + san + ".");
+	if (B.center - X.center >= 2) r.push_back("The centre: " + bestSan + " gives " + v.P + " pieces more control of the four middle squares, from where they reach the whole board.");
+	if (X.doubled > B.doubled) r.push_back("Pawns: " + san + " leaves two of " + v.P + " pawns on the same file, where they cannot protect each other.");
+	else if (X.isolated > B.isolated) r.push_back("Pawns: " + san + " leaves a pawn with no neighbour pawn to protect it.");
+	if (B.pair && !X.pair) r.push_back("Bishops: " + bestSan + " keeps both of them, which is useful once the board opens up.");
+	if (B.openRooks - X.openRooks >= 1) r.push_back("Rooks: " + bestSan + " puts a rook on a file with no pawns in the way.");
+	for (auto &s : r) if (!v.you) for (size_t p; (p = s.find("Your king:")) != std::string::npos;) s.replace(p, 10, "The king:");
 	if (r.size() > 3) r.resize(3);
 	return r;
 }
@@ -485,7 +485,7 @@ inline std::vector<std::string> describeMove(const Position &P, const Move &m, i
 		int g = see(P, m);
 		std::string s = std::string("captures the ") + pieceName(cp) + " on " + sqName(m.to);
 		if (m.to == recapSq) s = std::string("recaptures the ") + pieceName(cp) + " on " + sqName(m.to) + ", completing the exchange";
-		else if (g >= seeVal(cp) && cp >= 2 && P.b[m.to]) s += " (nothing can profitably take back, so it is a free " + std::string(pieceName(cp)) + ")";
+		else if (g >= seeVal(cp) && cp >= 2 && P.b[m.to]) s = std::string("takes the ") + pieceName(cp) + " on " + sqName(m.to) + " for free";
 		else if (g >= 1 && seeVal(cp) > seeVal(t)) s += std::string(" - winning a ") + pieceName(cp) + " for a " + pieceName(t);
 		else if (g >= 1) s += " and wins material";
 		else if (g == 0 && cp >= 2) s += " in an even exchange";
@@ -506,7 +506,7 @@ inline std::vector<std::string> describeMove(const Position &P, const Move &m, i
 		for (auto &r : A.legal()) if (r.to == m.to && see(A, r) >= 0) { safe = false; break; }
 		if (safe || typeOf(A.b[fk[0]]) == KING || typeOf(A.b[fk[1]]) == KING) {
 			forked = true;
-			out.push_back(std::string("forks the ") + pieceOn(A, fk[0]) + " and the " + pieceOn(A, fk[1]));
+			out.push_back(std::string("attacks two things at once, the ") + pieceOn(A, fk[0]) + " and the " + pieceOn(A, fk[1]) + " (a fork)");
 		}
 	}
 	if (!castle) {
@@ -517,9 +517,9 @@ inline std::vector<std::string> describeMove(const Position &P, const Move &m, i
 			if (!isNew) continue;
 			if (!x.absolute && pieceValue(typeOf(A.b[x.pinned])) < 3) continue;
 			std::string a = pieceOn(A, x.pinned), bb = pieceOn(A, x.behind);
-			if (x.absolute) out.push_back("pins the " + a + " against the king - it cannot legally move");
-			else if (x.skewer) out.push_back("skewers the " + a + " - when it moves, the " + bb + " behind it is lost");
-			else out.push_back("pins the " + a + " to the more valuable " + bb);
+			if (x.absolute) out.push_back("pins the " + a + " to its king, so it is not allowed to move");
+			else if (x.skewer) out.push_back("skewers the " + a + ": once it moves away, the " + bb + " behind it can be taken");
+			else out.push_back("pins the " + a + ": if it moves, the " + bb + " behind it can be taken");
 			break;
 		}
 		bool disc = false;
@@ -541,7 +541,7 @@ inline std::vector<std::string> describeMove(const Position &P, const Move &m, i
 		auto lb = loosePieces(P, 1 - mover), la = loosePieces(A, 1 - mover);
 		std::vector<std::string> nw;
 		for (int s : la) if (!contains(lb, s) && s != m.to) nw.push_back(pieceOn(A, s));
-		if (!nw.empty() && !cp) out.push_back("attacks the loose " + nw[0] + ", threatening to win it");
+		if (!nw.empty() && !cp) out.push_back("attacks the unprotected " + nw[0] + " and threatens to take it");
 	}
 	{
 		auto lb = loosePieces(P, mover), la = loosePieces(A, mover);
@@ -552,9 +552,9 @@ inline std::vector<std::string> describeMove(const Position &P, const Move &m, i
 	}
 	int backR = mover == WHITE ? 0 : 7;
 	if (P.full <= 12 && (t == KNIGHT || t == BISHOP) && rankOf(m.from) == backR && rankOf(m.to) != backR)
-		out.push_back(std::string("develops the ") + pieceName(t) + " to an active square");
+		out.push_back(std::string("brings the ") + pieceName(t) + " out to a useful square");
 	if (t == PAWN && (m.to == mk(3, 3) || m.to == mk(4, 3) || m.to == mk(3, 4) || m.to == mk(4, 4)) && P.full <= 15)
-		out.push_back("grabs space in the center");
+		out.push_back("takes more of the centre");
 	if (t == ROOK) {
 		int f = fileOf(m.to);
 		if (!pawnOnFile(A, f, mover) && !pawnOnFile(A, f, 1 - mover)) out.push_back(std::string("puts the rook on the open ") + char('a' + f) + "-file");

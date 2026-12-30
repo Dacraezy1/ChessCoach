@@ -75,6 +75,11 @@ int main() {
 					int n = 0;
 					for (auto &p : builtinPuzzles()) if (p.hasTheme(pg.theme)) n++;
 					CHECK(n >= pg.count, "not enough puzzles for theme " + pg.theme + " in " + l.id);
+				} else if (pg.kind == LPage::Challenge) {
+					Position pos;
+					CHECK(pos.setFen(pg.fen), "bad challenge FEN in " + l.id);
+					CHECK(!pg.sol.empty() && pg.sol.size() % 2 == 1 && !pg.hint.empty() && !pg.why.empty(), "incomplete challenge " + l.id + "/" + pg.title);
+					for (auto &u : pg.sol) { Move m; bool ok = findLegal(pos, u, m); CHECK(ok, "illegal challenge move " + u + " in " + l.id + "/" + pg.title); if (!ok) break; pos = pos.after(m); }
 				} else CHECK(pg.theme == "concepts" || pg.theme == "positions" || pg.theme == "tactics", "bad quiz kind in " + l.id);
 			}
 		}
@@ -85,13 +90,13 @@ int main() {
 	}
 	// progress round trip
 	{
-		Progress pr; pr.path = "/tmp/test_progress.txt";
+		Progress pr; pr.path = "tests/bin/test_progress.txt";
 		GameRecord g; g.userColor = 0; g.ts = 1; g.white = "A\tB"; g.black = "C"; g.result = "1-0"; g.opening = "Italian Game"; g.accuracy = 81.5; g.moves = 30; g.counts[7] = 2; g.themes["hung_piece"] = 2; g.accPhase[0] = 90;
 		pr.recordGame(g); pr.recordGame(g);
 		CHECK(pr.games.size() == 1, "duplicate game not merged");
 		pr.recordPuzzle("p001", {"fork"}, true, 800, 0); pr.recordPuzzle("p002", {"pin"}, false, 900, 1); pr.recordLesson("b1-board"); pr.recordQuiz("mixed", 4, 5);
 		CHECK(pr.save(), "save failed");
-		Progress q; CHECK(q.load("/tmp/test_progress.txt"), "load failed");
+		Progress q; CHECK(q.load("tests/bin/test_progress.txt"), "load failed");
 		CHECK(q.games.size() == 1 && q.games[0].themes["hung_piece"] == 2 && q.puzzles.size() == 2 && q.lessonsDone.count("b1-board") && q.quizzes.size() == 1 && q.puzzleRating == pr.puzzleRating, "progress round-trip mismatch");
 		for (int i = 0; i < 3; i++) { GameRecord h = g; h.moves = 31 + i; q.recordGame(h); }
 		auto ws = q.weaknesses(); CHECK(!ws.empty() && ws[0].theme == "hung_piece", "weakness analysis");

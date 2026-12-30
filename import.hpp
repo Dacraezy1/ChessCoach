@@ -33,7 +33,7 @@ inline std::string checkPosition(Position &p) {
 	if (p.b[0] != ROOK) p.castle &= ~2;
 	if (p.b[63] != -ROOK) p.castle &= ~4;
 	if (p.b[56] != -ROOK) p.castle &= ~8;
-	if (p.ep >= 0) {
+	if (p.ep >= 0) { // setFen already filters these; kept for positions built by hand
 		int r = p.stm == WHITE ? 5 : 2, pawnSq = p.ep + (p.stm == WHITE ? -8 : 8);
 		if (rankOf(p.ep) != r || p.b[p.ep] || p.b[pawnSq] != (p.stm == WHITE ? -PAWN : PAWN)) p.ep = -1;
 	}

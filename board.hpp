@@ -73,7 +73,7 @@ inline constexpr int KN[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2
 // even index = orthogonal, odd index = diagonal
 inline constexpr int KG[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
 
-enum class Status { Ongoing, Checkmate, Stalemate, FiftyMove, Insufficient };
+enum class Status { Ongoing, Checkmate, Stalemate, FiftyMove, Insufficient, Repetition };
 
 struct Position {
 	int8_t b[64];
@@ -120,6 +120,11 @@ struct Position {
 			if (c == 'q') castle |= 8;
 		}
 		ep = eps == "-" ? -1 : sqFromName(eps);
+		// an en-passant square is only meaningful behind a pawn that has just advanced two squares
+		if (ep >= 0) {
+			int pawn = ep + (stm == WHITE ? -8 : 8);
+			if (rankOf(ep) != (stm == WHITE ? 5 : 2) || b[ep] || b[pawn] != (stm == WHITE ? -PAWN : PAWN)) ep = -1;
+		}
 		half = h;
 		full = f < 1 ? 1 : f;
 		return kingSq(WHITE) >= 0 && kingSq(BLACK) >= 0;
@@ -407,6 +412,27 @@ struct Position {
 	}
 };
 
+// Status of the last position of a game, including threefold repetition (which needs the history).
+inline Status gameStatus(const std::vector<Position> &history) {
+	if (history.empty()) return Status::Ongoing;
+	const Position &last = history.back();
+	Status s = last.status();
+	if (s != Status::Ongoing) return s;
+	const std::string k = last.key();
+	int seen = 0;
+	for (auto &p : history) if (p.key() == k) seen++;
+	return seen >= 3 ? Status::Repetition : Status::Ongoing;
+}
+inline const char *drawReason(Status s) {
+	switch (s) {
+	case Status::Stalemate: return "stalemate";
+	case Status::FiftyMove: return "50-move rule";
+	case Status::Insufficient: return "insufficient material";
+	case Status::Repetition: return "threefold repetition";
+	default: return "";
+	}
+}
+
 inline int material(const Position &p, int c) {
 	int s = 0;
 	for (int i = 0; i < 64; i++) if (p.b[i] && colorOf(p.b[i]) == c) s += pieceValue(typeOf(p.b[i]));
@@ -490,11 +516,20 @@ struct Game {
 inline bool parsePgn(const std::string &text, Game &g, std::string &err) {
 	std::istringstream in(text);
 	std::string line, mt;
-	bool haveMoves = false;
+	bool haveMoves = false, inComment = false, firstLine = true;
 	while (std::getline(in, line)) {
+		if (firstLine && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3); // UTF-8 BOM
+		firstLine = false;
+		// a wrapped {comment} may start a line with '[' (e.g. "[%clk ...]"): that is not a tag
+		bool startsInComment = inComment;
+		for (char c : line) {
+			if (!inComment && c == ';') break;
+			if (c == '{') inComment = true;
+			else if (c == '}') inComment = false;
+		}
 		size_t a = line.find_first_not_of(" \t\r");
 		std::string t = a == std::string::npos ? "" : line.substr(a);
-		if (!t.empty() && t[0] == '[') {
+		if (!startsInComment && !t.empty() && t[0] == '[') {
 			if (haveMoves) break; // next game
 			size_t sp = t.find(' '), q1 = t.find('"'), q2 = t.rfind('"');
 			if (sp != std::string::npos && q1 != std::string::npos && q2 > q1)
@@ -524,7 +559,7 @@ inline bool parsePgn(const std::string &text, Game &g, std::string &err) {
 	while (ts >> tok) {
 		if (tok == "1-0" || tok == "0-1" || tok == "1/2-1/2" || tok == "*") { g.result = tok; break; }
 		if (tok[0] == '$') continue;
-		if (std::isdigit((unsigned char)tok[0])) {
+		if (std::isdigit((unsigned char)tok[0]) && tok.compare(0, 3, "0-0") != 0) { // "0-0" is castling
 			size_t d = tok.rfind('.');
 			if (d == std::string::npos) continue;
 			tok = tok.substr(d + 1);

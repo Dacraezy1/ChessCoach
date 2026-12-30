@@ -16,6 +16,7 @@
 
 #include "book.hpp"
 #include "knowledge.hpp"
+#include "plain.hpp"
 #include "tactics.hpp"
 #include "teach.hpp"
 
@@ -168,6 +169,8 @@ struct Review {
 	std::string openingName, eco, openingIdea;
 	std::vector<std::string> theoryMoves;
 	Position before;
+	// the plain-language short version (talk.hpp)
+	std::string headline, happened, instead, remember;
 	double accuracy() const { return (book || cls == CLS_BRILLIANT || cls == CLS_GREAT) ? 100.0 : moveAccuracy(drop); }
 };
 
@@ -192,6 +195,10 @@ inline double gameAccuracy(const std::vector<const Review *> &rv, int color) {
 	}
 	return cnt ? (sum / weights + cnt / inv) / 2 : 0;
 }
+
+} // namespace ch
+#include "talk.hpp"
+namespace ch {
 
 struct ReviewCtx {
 	bool hasPrev = false, prevWasCapture = false;
@@ -228,8 +235,8 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 	auto addFix = [&](bool withLine) {
 		if (!haveBest) return;
 		auto d = firstN(describeMove(P, r.best), 3);
-		F.push_back("Better was " + r.bestSan + (d.empty() ? "." : ": it " + joinAnd(d) + "."));
-		if (withLine && !bestLine.pv.empty()) F.push_back((beg ? "One good continuation: " : "The engine's idea: ") + pvLine(P, bestLine.pv, pvLen));
+		F.push_back("Better was " + sayMove(P, r.best) + (d.empty() ? "." : ": it " + joinAnd(d) + "."));
+		if (withLine && !bestLine.pv.empty()) F.push_back(beg ? "How it could go: " + sayLine(P, bestLine.pv, 3, v.you ? mover : -1) : "A good way to continue: " + pvLine(P, bestLine.pv, pvLen));
 	};
 
 	std::vector<Move> playedSeq{r.m}, bestSeq;
@@ -258,7 +265,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 	// 2. walked into mate
 	if (r.sPlayed.mate && r.sPlayed.v < 0 && r.sPlayed.v > -1000 && !(r.sBest.mate && r.sBest.v < 0)) {
 		int n = -r.sPlayed.v;
-		r.summary = "This move walks into a forced checkmate in " + std::to_string(n) + ".";
+		r.summary = "This move allows a forced checkmate in " + std::to_string(n) + ".";
 		W.push_back("After " + r.san + ", " + opp + " mates by force: " + pvLine(A, afterLine.pv, 2 * n - 1) + ".");
 		Position M = playPv(A, afterLine.pv, 2 * n - 1);
 		auto mp = matePattern(M);
@@ -309,7 +316,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 				int atkT = typeOf(A.b[om.from]);
 				if (om.to == r.m.to) {
 					bool capturedSomething = capturedType(P, r.m) != 0;
-					r.summary = std::string("This move ") + (defended ? "puts " : "hangs ") + v.P + " " + pieceName(capT) + (defended ? " where it is lost in an exchange." : " - it can be captured for free.");
+					r.summary = std::string("This move ") + (defended ? "puts " : "gives away ") + v.P + " " + pieceName(capT) + (defended ? " where it is lost in an exchange." : " for nothing.");
 					W.push_back(cap(v.P) + " " + std::string(pieceName(capT)) + " lands on " + sqName(om.to) + ", where " + oppP + " " + pieceName(atkT) + " on " + sqName(om.from) + " can capture it.");
 					if (!defended) Y.push_back("Nothing protects that square, so the piece is simply lost.");
 					else if (seeVal(atkT) < seeVal(capT)) Y.push_back("It is protected, but the capturing " + std::string(pieceName(atkT)) + " is worth less than your " + pieceName(capT) + ", so the exchange loses material.");
@@ -321,7 +328,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 					for (auto &t : threatsNow) if (t.kind == "win" && t.target == om.to) wasThreat = true;
 					bool lostDefender = !P.attackersOf(om.to, mover).empty() && defs.empty();
 					if (lostPts > seeVal(capT) + 1) r.summary = "This move costs " + matWords(lostPts) + ": " + opp + " starts by winning the " + pieceName(capT) + " on " + sqName(om.to) + " and more follows.";
-					else r.summary = std::string("This move leaves ") + v.P + " " + pieceName(capT) + " " + (defended ? "insufficiently protected" : "hanging") + " - it costs " + matWords(lostPts) + ".";
+					else r.summary = std::string("This move leaves ") + v.P + " " + pieceName(capT) + " " + (defended ? "without enough protection" : "with no protection") + " - it costs " + matWords(lostPts) + ".";
 					if (wasThreat) {
 						W.push_back(cap(opp) + " was already threatening to win the " + tgt + ", and " + r.san + " did not deal with it.");
 						Y.push_back("When a piece is attacked you must move it, protect it, block the attack or counter-attack with something bigger - " + r.san + " did none of these.");
@@ -357,7 +364,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 				}
 				r.theme = "allowed_tactic";
 			}
-			if (!afterLine.pv.empty()) W.push_back((beg ? "A likely continuation: " : "Likely continuation: ") + pvLine(A, afterLine.pv, beg ? 4 : 5) + ".");
+			if (!afterLine.pv.empty()) W.push_back(beg ? "What happens next: " + sayLine(A, afterLine.pv, 3, v.you ? mover : -1) : "Likely continuation: " + pvLine(A, afterLine.pv, 5) + ".");
 			addFix(true);
 			r.lesson = lessonFor(r.theme);
 			return;
@@ -369,7 +376,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 		auto d = firstN(describeMove(P, r.best), 3);
 		r.summary = "A tactic was available: " + r.bestSan + " wins " + matWords(netBest - std::min(netPlayed, 0)) + ".";
 		W.push_back(cap(v.P) + " opportunity: " + r.bestSan + (d.empty() ? " wins material." : " - it " + joinAnd(d) + "."));
-		Y.push_back("The engine's line shows the point: " + pvLine(P, bestLine.pv, pvLen) + ".");
+		Y.push_back("Here is the idea: " + (beg ? sayLine(P, bestLine.pv, 3, v.you ? mover : -1) : pvLine(P, bestLine.pv, pvLen) + "."));
 		Y.push_back("Instead " + r.san + " lets the chance pass, and it may not come back.");
 		F.push_back("Play " + r.bestSan + ".");
 		r.lesson = lessonFor("missed_tactic");
@@ -382,11 +389,11 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 	if (wb >= 70 && wp < 58) { r.summary = v.S + " let a good position slip - most of the advantage is gone."; r.theme = "conversion"; }
 	else if (wb >= 45 && wp < 35) r.summary = "This move turns a balanced position into a worse one.";
 	else if (wb < 40) r.summary = "This move makes an already difficult position harder.";
-	else if (r.cls == CLS_INACC) r.summary = r.san + " is playable, but " + r.bestSan + " is clearly more accurate.";
-	else r.summary = r.san + " clearly helps " + opp + ": " + v.P + " winning chances drop from " + std::to_string((int)std::lround(wb)) + "% to " + std::to_string((int)std::lround(wp)) + "%.";
+	else if (r.cls == CLS_INACC) r.summary = r.san + " is playable, but " + r.bestSan + " is clearly stronger.";
+	else r.summary = r.san + " helps " + opp + " a lot.";
 	if (haveBest) {
 		auto d = firstN(describeMove(P, r.best), 3);
-		W.push_back("There is no immediate tactic. The engine prefers " + r.bestSan + (d.empty() ? "." : ": it " + joinAnd(d) + "."));
+		W.push_back("Nothing is lost right away, but " + sayMove(P, r.best) + " was stronger" + (d.empty() ? "." : ": it " + joinAnd(d) + "."));
 		Feat fb = features(P.after(r.best), mover), fx = features(A, mover);
 		for (auto &s : featureReasons(fb, fx, r.bestSan, r.san, v)) Y.push_back(s);
 	}
@@ -403,8 +410,8 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 		for (auto &t : threatsAgainst(A, mover)) for (auto &u : threatsNow) if (t.kind == u.kind && t.target == u.target) still = true;
 		if (still) Y.push_back(cap(opp) + " was threatening " + threatsNow[0].what + ", and " + r.san + " did not stop it.");
 	}
-	if (Y.empty()) Y.push_back("The difference is long-term - piece coordination and plans rather than one concrete threat. The engine sees that " + r.bestSan + " keeps more options and fewer weaknesses.");
-	if (!bestLine.pv.empty()) F.push_back((beg ? "One good plan: " : "The engine's plan: ") + pvLine(P, bestLine.pv, pvLen));
+	if (Y.empty()) Y.push_back("There is no single trick here. " + r.bestSan + " simply keeps the pieces working together better and leaves fewer weak spots.");
+	if (!bestLine.pv.empty()) F.push_back(beg ? "How it could go: " + sayLine(P, bestLine.pv, 3, v.you ? mover : -1) : "A good plan: " + pvLine(P, bestLine.pv, pvLen));
 	if (r.theme.empty()) {
 		int ph = phaseOf(P);
 		r.theme = ph == 0 ? "opening" : (ph == 2 ? "endgame" : "positional");
@@ -443,7 +450,7 @@ inline void explainGoodMove(Review &r, const Position &P, const Voice &v, int re
 	if (r.why.empty()) r.why.push_back("It keeps the position healthy without creating any weaknesses.");
 	if (!r.isBest && r.drop >= 2 && !r.bestSan.empty()) {
 		auto bd = firstN(describeMove(P, r.best), 2);
-		r.fix.push_back("The engine slightly preferred " + r.bestSan + (bd.empty() ? "." : ", which " + joinAnd(bd) + "."));
+		r.fix.push_back("A tiny bit better was " + r.bestSan + (bd.empty() ? "." : ", which " + joinAnd(bd) + "."));
 	}
 }
 
@@ -588,8 +595,8 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 		explainGoodMove(r, P, v, (ctx.hasPrev && ctx.prevWasCapture) ? ctx.prev.to : -1);
 		if (cls == CLS_BRILLIANT) {
 			std::string gives = sac.piece ? std::string("the ") + pieceName(sac.piece) + (sac.square >= 0 ? " on " + sqName(sac.square) : "") : matWords(sac.points);
-			r.summary = "A brilliant move: " + v.S + (v.you ? " give up " : " gives up ") + matWords(sac.points) + " on purpose - and the engine confirms it is best.";
-			r.special = r.san + " offers " + gives + ", something most players would reject at first sight. It is a real sacrifice: along the engine's main line " + (v.you ? std::string("you stay") : v.S + " stays") + " about " + matWords(sac.points) + " down" + (sac.mateInLine ? " until the checkmate." : " at the end of the sequence.");
+			r.summary = "A brilliant move: " + v.S + (v.you ? " give up " : " gives up ") + matWords(sac.points) + " on purpose, and it is still the best move.";
+			r.special = r.san + " offers " + gives + ", something most players would never consider. It is a real sacrifice: even after the best replies " + (v.you ? std::string("you stay") : v.S + " stays") + " about " + matWords(sac.points) + " down" + (sac.mateInLine ? " until the checkmate." : " at the end of the sequence.");
 			size_t pvl = v.lvl == Level::Beginner ? 5 : 8;
 			if (sac.mateInLine) {
 				Position M = playPv(P, bl.pv, 40);
@@ -601,7 +608,7 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 				for (auto &mv : pvMovesOf(A, al.pv)) full.push_back(mv);
 				Position E = playSettled(P, full, 4, 8);
 				std::string comp = compensationText(E, P.stm);
-				r.why.insert(r.why.begin(), "The sacrifice works because of what you get in return" + (comp.empty() ? std::string(": the engine's line keeps the position in your favour even without the material.") : ": " + comp + "."));
+				r.why.insert(r.why.begin(), "The sacrifice works because of what you get in return" + (comp.empty() ? std::string(": the position stays in your favour even without the material.") : ": " + comp + "."));
 				r.why.push_back("Main line: " + pvLine(P, bl.pv, pvl) + ".");
 			}
 			r.lesson = "A sacrifice is only good when you can see what it buys - a mate, a winning attack, regained material. Before you give up a piece, calculate the forcing replies to the end; if one defence refutes it, don't play it.";
@@ -612,10 +619,10 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 			Move sm;
 			bool haveSm = before.lines.size() >= 2 && !before.lines[1].pv.empty() && findLegal(P, before.lines[1].pv[0], sm);
 			if (haveSm) {
-				second = " The next best move, " + P.san(sm) + ", already drops " + v.P + " winning chances from " + std::to_string((int)std::lround(r.wpBest)) + "% to " + std::to_string((int)std::lround(r.wpSecond)) + "%";
-				second += " (the engine expects " + pvLine(P, before.lines[1].pv, 4) + ").";
+				second = " The next best move, " + P.san(sm) + ", would be much weaker: from " + chanceWords(r.wpBest) + " down to " + chanceWords(r.wpSecond);
+				second += " (it would go " + pvLine(P, before.lines[1].pv, 4) + ").";
 			}
-			r.summary = saves ? "A great move: the only move that keeps the balance." : "A great move: the only move that keeps the advantage.";
+			r.summary = saves ? "A great move: the only one that keeps the game level." : "A great move: the only one that keeps you ahead.";
 			r.special = r.san + " was critical - the alternatives let the position slip." + second;
 			if (haveSm) {
 				Position S = P.after(sm);
@@ -636,7 +643,7 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 			r.summary = "A known opening move" + (r.openingName.empty() ? std::string(".") : " in the " + r.openingName + ".");
 			r.special = r.openingName.empty() ? "" : "You are in theory: " + r.openingName + (r.eco.empty() ? "" : " (" + r.eco + ")") + ".";
 		} else if (cls == CLS_BEST) {
-			r.summary = r.onlyLegal ? "The only legal move." : (mating ? "Checkmate!" : "The best move - the engine's first choice.");
+			r.summary = r.onlyLegal ? "The only legal move." : (mating ? "Checkmate!" : "The best move in this position.");
 		} else if (cls == CLS_EXCELLENT) r.summary = "Excellent - practically as good as the very best move.";
 		else r.summary = "A good, solid move" + (r.drop >= 2 && !r.bestSan.empty() ? ", although " + r.bestSan + " was slightly more accurate." : ".");
 	}
@@ -666,6 +673,10 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 		r.punishWalk = walkLine(P, seq, walk + 1);
 	}
 	r.terms = termsIn(r.lines);
+	{
+		CoachTalk t = coachTalk(r, v);
+		r.headline = t.headline; r.happened = t.happened; r.instead = t.instead; r.remember = t.remember;
+	}
 	return r;
 }
 

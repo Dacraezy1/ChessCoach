@@ -11,12 +11,15 @@
 #include <mutex>
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -67,7 +70,9 @@ class Engine {
 	pid_t pid_ = -1;
 #endif
 	int wfd_ = -1;
-	FILE *rf_ = nullptr;
+	int rfd_ = -1;
+	std::string buf_;     // bytes read from the engine but not yet returned as lines
+	bool alive_ = false;  // false once the process died or stopped answering
 	std::string name_;
 
   public:
@@ -77,8 +82,12 @@ class Engine {
 	~Engine() { stop(); }
 
 	const std::string &name() const { return name_; }
+	bool alive() const { return alive_; }
+	int handshakeMs = 15000; // a program that does not speak UCI must not freeze the caller
 
 	bool start(const std::string &path, std::string &err) {
+		stop();
+		buf_.clear();
 #ifdef _WIN32
 		static std::mutex m; // stop engines started side by side inheriting each other's pipes
 		std::lock_guard<std::mutex> lock(m);
@@ -88,21 +97,27 @@ class Engine {
 		if (!CreatePipe(&outR, &outW, &sa, 0)) { CloseHandle(inR); CloseHandle(inW); err = "pipe failed"; return false; }
 		SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
 		SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
-		STARTUPINFOA si{};
+		STARTUPINFOW si{};
 		si.cb = sizeof si;
 		si.dwFlags = STARTF_USESTDHANDLES;
 		si.hStdInput = inR;
 		si.hStdOutput = outW;
 		PROCESS_INFORMATION pi{};
-		std::string cmd = "\"" + path + "\"";
-		BOOL made = CreateProcessA(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+		// paths from Qt are UTF-8, paths from argv/getenv are in the ANSI code page
+		UINT cp = CP_UTF8;
+		int len = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+		if (!len) { cp = CP_ACP; len = MultiByteToWideChar(cp, 0, path.c_str(), -1, nullptr, 0); }
+		std::wstring wide(len > 0 ? len - 1 : 0, L'\0');
+		if (len > 1) MultiByteToWideChar(cp, 0, path.c_str(), -1, &wide[0], len);
+		std::wstring cmd = L"\"" + wide + L"\"";
+		BOOL made = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
 		CloseHandle(inR);
 		CloseHandle(outW);
 		if (!made) { CloseHandle(inW); CloseHandle(outR); err = "could not start '" + path + "'"; return false; }
 		CloseHandle(pi.hThread);
 		proc_ = pi.hProcess;
 		wfd_ = _open_osfhandle((intptr_t)inW, 0);
-		rf_ = _fdopen(_open_osfhandle((intptr_t)outR, _O_RDONLY), "r");
+		rfd_ = _open_osfhandle((intptr_t)outR, _O_RDONLY);
 #else
 		signal(SIGPIPE, SIG_IGN);
 		int in[2], out[2];
@@ -123,17 +138,21 @@ class Engine {
 		close(in[0]);
 		close(out[1]);
 		wfd_ = in[1];
-		rf_ = fdopen(out[0], "r");
+		rfd_ = out[0];
 #endif
+		alive_ = true;
 		send("uci");
 		std::string l;
 		bool ok = false;
-		while (recv(l)) {
+		auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(handshakeMs);
+		while (std::chrono::steady_clock::now() < until && recv(l, handshakeMs)) {
 			if (l.rfind("id name ", 0) == 0) name_ = l.substr(8);
 			if (l == "uciok") { ok = true; break; }
 		}
-		if (!ok) { err = "'" + path + "' did not answer the UCI handshake"; stop(); return false; }
-		ready();
+		if (ok) {
+			try { ready(); } catch (const std::exception &) { ok = false; }
+		}
+		if (!ok) { err = "'" + path + "' did not answer the UCI handshake (is it a UCI chess engine?)"; stop(); return false; }
 		return true;
 	}
 
@@ -150,19 +169,24 @@ class Engine {
 		if (pid_ > 0) {
 			send("quit");
 			closePipes();
-			kill(pid_, SIGTERM);
 			int st;
-			waitpid(pid_, &st, 0);
+			bool gone = false;
+			for (int i = 0; i < 100 && !gone; i++) { // give it a second to leave on its own
+				gone = waitpid(pid_, &st, WNOHANG) != 0;
+				if (!gone) usleep(10000);
+			}
+			if (!gone) { kill(pid_, SIGKILL); waitpid(pid_, &st, 0); }
 			pid_ = -1;
 		}
 #endif
+		alive_ = false;
 	}
 
 	void closePipes() {
 		if (wfd_ >= 0) close(wfd_);
 		wfd_ = -1;
-		if (rf_) fclose(rf_);
-		rf_ = nullptr;
+		if (rfd_ >= 0) close(rfd_);
+		rfd_ = -1;
 	}
 
 	void send(const std::string &s) {
@@ -171,20 +195,52 @@ class Engine {
 		auto r = write(wfd_, l.c_str(), (unsigned)l.size());
 		(void)r;
 	}
-	bool recv(std::string &line) {
-		if (!rf_) return false;
+	// Next line from the engine. Returns false at end of file or after `timeoutMs` of silence.
+	bool recv(std::string &line, int timeoutMs) {
 		line.clear();
-		int c;
-		while ((c = fgetc(rf_)) != EOF && c != '\n')
-			if (c != '\r') line += (char)c;
-		return c != EOF || !line.empty();
+		if (rfd_ < 0) return false;
+		for (;;) {
+			size_t nl = buf_.find('\n');
+			if (nl != std::string::npos) {
+				line = buf_.substr(0, nl);
+				buf_.erase(0, nl + 1);
+				if (!line.empty() && line.back() == '\r') line.pop_back();
+				return true;
+			}
+			if (!waitReadable(timeoutMs)) break;
+			char tmp[4096];
+			auto n = read(rfd_, tmp, sizeof tmp);
+			if (n <= 0) break;
+			buf_.append(tmp, (size_t)n);
+		}
+		alive_ = false;
+		return false;
+	}
+	bool waitReadable(int timeoutMs) {
+#ifdef _WIN32
+		HANDLE h = (HANDLE)_get_osfhandle(rfd_);
+		for (ULONGLONG until = GetTickCount64() + timeoutMs;;) {
+			DWORD avail = 0;
+			if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) return true; // broken pipe: let read() report it
+			if (avail) return true;
+			if (GetTickCount64() >= until) return false;
+			Sleep(2);
+		}
+#else
+		pollfd p{rfd_, POLLIN, 0};
+		int r;
+		do r = poll(&p, 1, timeoutMs);
+		while (r < 0 && errno == EINTR);
+		return r > 0;
+#endif
 	}
 	void option(const std::string &n, const std::string &v) { send("setoption name " + n + " value " + v); }
 	void ready() {
 		send("isready");
 		std::string l;
-		while (recv(l)) if (l == "readyok") return;
-		throw std::runtime_error("engine closed unexpectedly");
+		while (recv(l, handshakeMs)) if (l == "readyok") return;
+		alive_ = false;
+		throw std::runtime_error("engine closed or stopped responding");
 	}
 	void newGame() { send("ucinewgame"); ready(); }
 
@@ -195,7 +251,8 @@ class Engine {
 		send(movetime > 0 ? "go movetime " + std::to_string(movetime) : "go depth " + std::to_string(depth));
 		Analysis a;
 		std::string l;
-		while (recv(l)) {
+		const int quiet = movetime > 0 ? movetime + 30000 : 600000; // longest silence we accept
+		while (recv(l, quiet)) {
 			if (l.rfind("bestmove", 0) == 0) {
 				std::istringstream is(l);
 				std::string t, m;
@@ -233,7 +290,8 @@ class Engine {
 			a.lines[mp - 1].pv = pv;
 			a.lines[mp - 1].depth = depth_;
 		}
-		throw std::runtime_error("engine closed unexpectedly");
+		alive_ = false;
+		throw std::runtime_error("engine closed or stopped responding");
 	}
 };
 

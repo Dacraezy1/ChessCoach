@@ -7,13 +7,17 @@
 namespace ch {
 
 struct LPage {
-	enum Kind { Text, Practice, Quiz } kind = Text;
+	enum Kind { Text, Practice, Quiz, Challenge } kind = Text;
 	std::string title, body, fen;
 	std::vector<std::string> demo;   // UCI moves played from `fen` when the student presses "Play the idea"
 	std::vector<std::string> arrows; // "e2e4" pairs drawn on the board
 	std::vector<std::string> marks;  // squares to highlight
 	std::string theme;               // Practice: puzzle theme, Quiz: "concepts" / "positions"
 	int count = 3;
+	// Challenge: the student finds sol[0], sol[2], ... on the board; sol[1], sol[3], ... are the replies
+	std::vector<std::string> sol;
+	std::string hint, why;
+	bool graded() const { return kind != Text; }
 };
 struct Lesson {
 	std::string id, title, blurb;
@@ -38,12 +42,48 @@ inline LPage Qz(const char *kind, int n, const char *title = "Check your underst
 	p.body = "A few questions on what you just learned.";
 	return p;
 }
+inline LPage C(const char *title, const char *task, const char *fen, std::vector<std::string> sol, const char *hint, const char *why) {
+	LPage p;
+	p.kind = LPage::Challenge; p.title = title; p.body = task; p.fen = fen; p.sol = sol; p.hint = hint; p.why = why;
+	return p;
+}
+
+// Interactive "your turn" positions, added to the matching lesson just before its practice and quiz.
+inline void addChallenges(std::vector<Lesson> &L) {
+	auto add = [&](const char *id, LPage p) {
+		for (auto &l : L)
+			if (l.id == id) {
+				auto at = l.pages.begin();
+				while (at != l.pages.end() && at->kind != LPage::Practice && at->kind != LPage::Quiz) ++at;
+				l.pages.insert(at, p);
+			}
+	};
+	add("b1-board", C("Your turn: the knight", "<p>White to move. <b>Capture the black rook</b> with your knight.</p>",
+	                  "7k/8/8/3r4/8/4N3/8/K7 w - - 0 1", {"e3d5"}, "The knight moves in an L: two squares one way, one sideways.",
+	                  "The knight reaches d5 in an L-shape and wins a whole rook."));
+	add("b2-values", C("Your turn: the right capture", "<p>Your queen can capture a pawn or a knight. <b>Take the one that is safe.</b></p>",
+	                   "4k3/8/2p5/3p3n/8/8/8/3QK3 w - - 0 1", {"d1h5"}, "Look along the file and the diagonal. Which target has no defender?",
+	                   "The knight on h5 had no defender. The d5 pawn is protected by the c6 pawn, so taking it would lose the queen."));
+	add("b3-checkmate", C("Your turn: back-rank mate", "<p>White to move. <b>Give checkmate.</b></p>",
+	                      "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", {"d1d8"}, "The black king cannot step forward past its own pawns.",
+	                      "Rd8 is mate: the pawns that protect the king also trap it."));
+	add("b4-special", C("Your turn: en passant", "<p>Black has just played d7-d5. <b>Capture that pawn</b> en passant.</p>",
+	                    "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", {"e5d6"}, "Capture as if the d-pawn had moved only one square.",
+	                    "The e5 pawn moves to d6 and the pawn on d5 is removed."));
+	add("b4-special", C("Your turn: castle", "<p>White to move. <b>Castle kingside</b> to tuck your king away.</p>",
+	                    "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4", {"e1g1"}, "Move the king two squares towards the h1 rook.",
+	                    "The king is safe behind three pawns and the rook joins the game."));
+	add("b8-forks", C("Your turn: win the rook", "<p>White to move. <b>Fork the king and rook</b>, then collect.</p>",
+	                  "r3k3/8/8/3N4/8/8/8/4K3 w - - 0 1", {"d5c7", "e8d7", "c7a8"}, "Which knight square attacks both e8 and a8?",
+	                  "Nc7+ checks the king, so there is no time to save the rook."));
+}
 static const char *START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 } // namespace lessons_detail
 
 inline const std::vector<Lesson> &allLessons() {
 	using namespace lessons_detail;
-	static const std::vector<Lesson> L = {
+	static const std::vector<Lesson> L = [] {
+		std::vector<Lesson> v = {
 	    // =============================================================== BEGINNER
 	    {"b1-board", "The board and how pieces move", "Learn how every piece moves and captures.", 0, {
 	        T("The board", "<p>Chess is played on 64 squares. Each player starts with <b>16 pieces</b>: 8 pawns, 2 rooks, 2 knights, 2 bishops, 1 queen and 1 king. White always moves first and the players alternate.</p><p><b>Tip:</b> click any piece on the board to see where it can move - the dots show its legal moves. Try it with a knight!</p><p>The queen starts on her own colour (white queen on a light square, black queen on a dark square).</p>", START),
@@ -207,7 +247,32 @@ inline const std::vector<Lesson> &allLessons() {
 	        T("Reading the position", "<p>Chess strategy is about <b>imbalances</b> (Silman): minor-piece differences, pawn structure, space, material, control of key squares, development lead, initiative. <b>Static</b> advantages (structure, extra pawn) last; <b>dynamic</b> ones (initiative, development) fade - convert them in time."),
 	        T("A practical approach", "<p>Find the biggest imbalance in favour of you and build the plan around it. If your opponent has the imbalance, aim to neutralise or trade it."),
 	        Qz("concepts", 3)}},
+	    // =============================================================== OPENING AND ENDGAME PRACTICE
+	    {"b-openings", "Opening practice: play the moves", "Play three reliable openings yourself, move by move.", 0, {
+	        T("How to practise openings", "<p>Do not memorise blindly. On every move ask: does it help control the <b>centre</b>, <b>develop</b> a piece or make my <b>king safe</b>?</p><p>On the next pages you play one side and the reply is made for you.</p>", START),
+	        C("The Italian Game (White)", "<p>Open with the king's pawn, develop the knight, then the bishop towards f7, and prepare to build the centre.</p>", START,
+	          {"e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d3"}, "Pawn, knight, bishop, then support the centre.",
+	          "Your pieces are active, the centre is solid and you are ready to castle."),
+	        C("The Queen's Gambit (White)", "<p>Start with the queen's pawn and challenge Black's centre from the side.</p>", START,
+	          {"d2d4", "d7d5", "c2c4", "e7e6", "b1c3", "g8f6", "c1g5", "f8e7", "e2e3"}, "d-pawn, c-pawn, queen's knight, bishop, then support.",
+	          "You have more central space and the c1 bishop got out before e3 shut it in."),
+	        C("Meeting 1.e4 with 1...e5 (Black)", "<p>White has played e4. Answer in the centre and develop.</p>", "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+	          {"e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6"}, "Match the pawn, protect it with a knight, then bring out bishop and knight.",
+	          "Both centre and development are level: a healthy game for Black."),
+	    }},
+	    {"i-endgames", "Essential endgame technique", "Mates and pawn endings every player needs.", 1, {
+	        T("Activate the king", "<p>In the endgame the king is a <b>fighting piece</b>. March it to the centre and in front of your passed pawns.</p><p>You can also practise whole endgames against Stockfish: use <b>Endgame drills</b> on the Play page.</p>"),
+	        C("Two rooks: finish the ladder", "<p>White to move. <b>Give checkmate.</b></p>", "7k/R7/8/8/8/8/8/1R4K1 w - - 0 1", {"b1b8"},
+	          "One rook already holds the seventh rank.", "One rook cuts off the seventh rank while the other checks on the eighth."),
+	        C("Queen and king mate", "<p>White to move. <b>Checkmate in one.</b></p>", "7k/8/6K1/8/8/8/8/1Q6 w - - 0 1", {"b1b8"},
+	          "Your king already covers g7 and h7.", "The queen checks along the eighth rank and your king covers the escape squares."),
+	        C("Promote with care", "<p>White to move. Promote, but <b>do not allow stalemate</b>: find the move that wins.</p>", "8/P7/8/8/8/1k6/8/6K1 w - - 0 1", {"a7a8q"},
+	          "A new queen on a8 is safe here.", "The new queen wins easily. Always check the enemy king still has a move."),
+	    }},
 	};
+		addChallenges(v);
+		return v;
+	}();
 	return L;
 }
 inline const Lesson *findLesson(const std::string &id) {

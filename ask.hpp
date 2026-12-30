@@ -445,15 +445,10 @@ inline AskAnswer answerPlan(const Position &p, const Analysis &a, Level lvl) {
 
 inline std::string reviewHtml(const Review &r, Level lvl, bool withLine = true) {
 	std::string h = "<b>" + moveLabel(r) + std::string(clsSymbol(r.cls)) + " - " + r.cls + "</b>";
-	if (!r.summary.empty()) h += "<p>" + r.summary + "</p>";
-	if (!r.special.empty()) h += "<p><i>" + r.special + "</i></p>";
-	std::vector<std::string> v;
-	for (auto &s : r.what) v.push_back(s);
-	for (auto &s : r.why) v.push_back(s);
-	if (!v.empty()) h += bullets(v);
-	if (!r.fix.empty()) h += "<p><b>Instead:</b></p>" + bullets(r.fix);
-	if (!r.lesson.empty() && lvl != Level::Advanced) h += "<p><b>Lesson:</b> " + r.lesson + "</p>";
-	if (!r.think.empty()) h += "<p><b>Ask yourself next time:</b> " + r.think + "</p>";
+	h += "<p><b>" + r.headline + "</b> " + r.happened + "</p>";
+	if (!r.instead.empty()) h += "<p><b>Play this instead:</b> " + r.instead + "</p>";
+	if (lvl != Level::Beginner && !r.why.empty()) h += "<p><b>More detail:</b></p>" + bullets(r.why);
+	if (!r.remember.empty()) h += "<p><b>Remember:</b> " + r.remember + "</p>";
 	(void)withLine;
 	return h;
 }

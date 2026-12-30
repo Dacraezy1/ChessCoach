@@ -5,80 +5,156 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-env:
-  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '2.3.0' }}
+
+permissions:
+  contents: read
+
 jobs:
   ubuntu:
+    name: Ubuntu (tests, deb, tar.gz, AppImage)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y qt6-base-dev pkg-config stockfish zstd file
-      - run: echo "VERSION=${VERSION#v}" >> "$GITHUB_ENV"
-      - run: make -j$(nproc) && make test
-      - run: scripts/package.sh deb && scripts/package.sh tar
-      - name: AppImage
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches version.hpp
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qx "#define CHESSCOACH_VERSION \"${GITHUB_REF_NAME#v}\"" version.hpp
+      - run: sudo apt-get update && sudo apt-get install -y qt6-base-dev pkg-config stockfish file dpkg-dev wget libxkbcommon-x11-0 libxcb-cursor0
+      - run: make -j"$(nproc)"
+      - run: make test
+      - name: GUI self-tests (no display)
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
-          make install DESTDIR=$PWD/AppDir PREFIX=/usr
-          base=https://github.com/linuxdeploy
-          wget -q $base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          wget -q $base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
-          chmod +x linuxdeploy*.AppImage
-          export APPIMAGE_EXTRACT_AND_RUN=1 QMAKE=/usr/lib/qt6/bin/qmake LDAI_OUTPUT=dist/ChessCoach-$VERSION-x86_64.AppImage
-          ./linuxdeploy-x86_64.AppImage --appdir AppDir -e AppDir/usr/bin/chesscoach-gui -d AppDir/usr/share/applications/chesscoach.desktop -i AppDir/usr/share/icons/hicolor/scalable/apps/chesscoach.svg --plugin qt --output appimage
-      - uses: actions/upload-artifact@v4
+          for t in v24 nav train; do
+            ./chesscoach-gui --engine /usr/games/stockfish --selftest "$t" --shot "/tmp/$t"
+          done
+      - run: scripts/package.sh deb
+      - run: scripts/package.sh tar
+      - run: scripts/appimage.sh
+      - name: Smoke-test the packages
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          chesscoach --version
+          chesscoach-gui --version
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/*.AppImage --version
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
+          if-no-files-found: error
           path: |
             dist/*.deb
-            dist/*.tar.*
+            dist/*.tar.gz
             dist/*.AppImage
+
+  arch:
+    name: Arch Linux (pkg.tar.zst)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git qt6-base pkgconf
+      - uses: actions/checkout@v7
+      - name: makepkg (as an unprivileged user)
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su builder -c 'scripts/package.sh arch'
+      - name: Smoke-test the package
+        run: |
+          pacman -U --noconfirm dist/*.pkg.tar.zst
+          chesscoach --version
+          chesscoach-gui --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          if-no-files-found: error
+          path: dist/*.pkg.tar.zst
+
   fedora:
+    name: Fedora (rpm)
     runs-on: ubuntu-24.04
     container: fedora:latest
     steps:
       - run: dnf install -y gcc-c++ make qt6-qtbase-devel pkgconf-pkg-config rpm-build git tar
-      - uses: actions/checkout@v4
-      - run: VERSION=${VERSION#v} scripts/package.sh rpm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+      - run: make -j"$(nproc)" && make test-core
+      - run: scripts/package.sh rpm
+      - name: Smoke-test the package
+        run: |
+          dnf install -y dist/*.x86_64.rpm
+          chesscoach --version
+          chesscoach-gui --version
+      - uses: actions/upload-artifact@v7
         with:
           name: rpm
-          path: dist/*.rpm
+          if-no-files-found: error
+          path: dist/*.x86_64.rpm
+
   windows:
-    runs-on: windows-latest
+    name: Windows x64 (portable zip)
+    runs-on: windows-2025
     defaults:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
+          update: true
           install: make zip
           pacboy: gcc:p qt6-base:p pkgconf:p ntldd:p
-      - run: make -j$(nproc)
+      - run: make -j"$(nproc)"
+      - run: make test-core
       - name: Bundle
         run: |
+          V=$(sed -n 's/^#define CHESSCOACH_VERSION "\(.*\)"/\1/p' version.hpp)
           d=dist/ChessCoach
           mkdir -p $d
-          cp chesscoach-gui.exe chesscoach.exe LICENSE README.md $d/
+          cp chesscoach-gui.exe chesscoach.exe LICENSE README.md CHANGELOG.md $d/
           windeployqt6 $d/chesscoach-gui.exe
-          ntldd -R $d/chesscoach-gui.exe $d/*/*.dll | grep -i ucrt64 | awk '{print $3}' | sort -u | while read -r f; do cp -n "$(cygpath -u "$f")" $d/ || true; done
-          cd dist && zip -qr ChessCoach-windows-x64.zip ChessCoach
-      - uses: actions/upload-artifact@v4
+          # copy the MinGW runtime DLLs that windeployqt does not handle
+          ntldd -R $d/chesscoach-gui.exe $d/chesscoach.exe $(find $d -mindepth 2 -name '*.dll') \
+            | grep -i ucrt64 | awk '{print $3}' | sort -u \
+            | while read -r f; do cp -n "$(cygpath -u "$f")" $d/ || true; done
+          (cd dist && zip -qr "ChessCoach-$V-windows-x64.zip" ChessCoach)
+      - name: Smoke-test the bundle without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Set-Location dist\ChessCoach
+          foreach ($exe in 'chesscoach.exe', 'chesscoach-gui.exe') {
+            $p = Start-Process -FilePath ".\$exe" -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "$exe failed with exit code $($p.ExitCode)" }
+          }
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
+          if-no-files-found: error
           path: dist/*.zip
+
   release:
+    name: Publish GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ubuntu, fedora, windows]
+    needs: [ubuntu, arch, fedora, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: out
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" out/* --generate-notes --repo "$GITHUB_REPOSITORY"
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum -- * > SHA256SUMS)
+          notes="docs/RELEASE_NOTES_${GITHUB_REF_NAME#v}.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+          elif [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "ChessCoach $GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "ChessCoach $GITHUB_REF_NAME" --generate-notes
+          fi
