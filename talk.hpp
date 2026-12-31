@@ -7,6 +7,8 @@ namespace ch {
 struct CoachTalk {
 	std::string headline; // one line verdict
 	std::string happened; // what the move did, or what goes wrong now
+	std::string reason;   // why that is a problem (mistakes only)
+	std::string threat;   // what the opponent was already threatening, if the move left it there
 	std::string instead;  // the better move (empty when there is nothing to improve)
 	std::string remember; // one habit to take away (empty for good moves)
 };
@@ -99,7 +101,29 @@ inline CoachTalk coachTalk(const Review &r, const Voice &v) {
 		t.instead += d.empty() ? "." : ". " + sentences(d);
 		if (r.bestPv.size() > 1) t.instead += " For example: " + sayLine(P, r.bestPv, 3, reader);
 	}
-	if (isBadCls(c)) t.remember = simpleTip(r.theme);
+	if (isBadCls(c)) {
+		t.remember = simpleTip(r.theme);
+		// Why: reuse the checked reasons. Beginners get one, others two, advanced players three.
+		const size_t most = v.lvl == Level::Beginner ? 1 : v.lvl == Level::Intermediate ? 2 : 3;
+		size_t n = 0;
+		if (r.theme == "missed_tactic") t.reason = r.summary; // names the move and what it wins
+		for (auto &s : r.why) {
+			if (r.theme == "missed_tactic" || n >= most) break;
+			if (s == r.cause) continue;
+			// intermediate and beginner text stays free of raw move lists
+			if (v.lvl != Level::Advanced && s.rfind("Here is the idea: ", 0) == 0) continue;
+			t.reason += (n++ ? " " : "") + s;
+		}
+		// The threat: only one that existed before the move and that Stockfish's reply actually carries out.
+		// (A static threat alone can be wrong, for example when the move pins the attacker.)
+		for (auto &u : threatsAgainst(P, r.mover)) {
+			if (r.afterPv.empty() || r.afterPv[0] != u.m.uci()) continue;
+			t.threat = std::string("Even before this move, ") + (you ? "your opponent" : v.O) + " was threatening " + u.what + ", and the move did not stop it.";
+			break;
+		}
+		if (v.lvl == Level::Advanced && !r.bestPv.empty())
+			t.instead += (t.instead.empty() ? "" : " ") + std::string("Line to calculate: ") + pvLine(P, r.bestPv, 8) + ".";
+	}
 	return t;
 }
 

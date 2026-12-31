@@ -446,6 +446,8 @@ inline AskAnswer answerPlan(const Position &p, const Analysis &a, Level lvl) {
 inline std::string reviewHtml(const Review &r, Level lvl, bool withLine = true) {
 	std::string h = "<b>" + moveLabel(r) + std::string(clsSymbol(r.cls)) + " - " + r.cls + "</b>";
 	h += "<p><b>" + r.headline + "</b> " + r.happened + "</p>";
+	if (!r.reason.empty()) h += "<p><b>Why:</b> " + r.reason + "</p>";
+	if (!r.threat.empty()) h += "<p><b>Watch out:</b> " + r.threat + "</p>";
 	if (!r.instead.empty()) h += "<p><b>Play this instead:</b> " + r.instead + "</p>";
 	if (lvl != Level::Beginner && !r.why.empty()) h += "<p><b>More detail:</b></p>" + bullets(r.why);
 	if (!r.remember.empty()) h += "<p><b>Remember:</b> " + r.remember + "</p>";

@@ -1,6 +1,7 @@
 // train_coach: build labelled mistakes with Stockfish and train the network in nn.hpp.
 //   train_coach gen <seed> <seconds> <data.txt> [stockfish]
 //   train_coach train <test.txt> <nn_weights.hpp> <train.txt>...
+//   train_coach eval <data.txt>
 // Labels come from deeper "what if" searches (what if the player had passed?),
 // not from the hand-written rules, so the two can be compared fairly.
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <random>
 #include <sstream>
 #include <cstring>
+#include <set>
 #include "../coach.hpp"
 #include "../nn.hpp"
 using namespace ch;
@@ -28,10 +30,12 @@ static int generate(unsigned seed, int seconds, const std::string &out, const st
 	std::ofstream f(out, std::ios::app);
 	auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 	int count = 0;
+	unsigned long game = seed * 100000ul;
 	while (std::chrono::steady_clock::now() < end) {
 		Position P;
 		P.setFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
 		e.newGame();
+		game++;
 		for (int ply = 0; ply < 100 && std::chrono::steady_clock::now() < end; ply++) {
 			auto legal = P.legal();
 			if (legal.empty() || P.insufficient() || P.half >= 80) break;
@@ -72,9 +76,22 @@ static int generate(unsigned seed, int seconds, const std::string &out, const st
 								if (!sn.lines.empty() && !sn.lines[0].pv.empty())
 									probe = nn::probeCause(P, b.lines[0].pv, sn.lines[0].pv[0], c.lines[0].pv[0], wb, wp, 100 - winPct(sn.lines[0].score));
 								auto x = nn::features(P, m, b.lines[0].pv, c.lines[0].pv, wb, wp);
-								f << y << ' ' << ruleClass(r.theme) << ' ' << probe;
+								nn::setProbe(x, probe);
+								// position + move identifies a sample, so train and test can be checked for overlap
+								const std::string fen = P.fen();
+								const size_t key = std::hash<std::string>{}(fen.substr(0, fen.rfind(' ', fen.rfind(' ') - 1)) + m.uci());
+								f << y << ' ' << ruleClass(r.theme) << ' ' << probe << ' ' << game << ' ' << key << ' ' << W << ' ' << Wp << ' ' << Wn;
 								for (float z : x) f << ' ' << z;
-								f << '\n';
+								// raw inputs after a tab, so features can be changed later without generating again
+								f << '\t' << fen << '|' << m.uci() << '|';
+								for (auto &u : b.lines[0].pv) f << u << ' ';
+								f << '|';
+								for (auto &u : c.lines[0].pv) f << u << ' ';
+								f << '|';
+								if (!sn.lines.empty())
+									for (auto &u : sn.lines[0].pv) f << u << ' ';
+								f << '|' << wb << '|' << wp << '|' << (sn.lines.empty() ? -1 : 100 - winPct(sn.lines[0].score));
+								f << std::endl; // flushed, so an interrupted run keeps what it made
 								count++;
 							}
 						}
@@ -88,14 +105,20 @@ static int generate(unsigned seed, int seconds, const std::string &out, const st
 	return 0;
 }
 
-struct Sample { nn::Input x; int y, rule, probe; };
+struct Sample {
+	nn::Input x;
+	int y, rule, probe;
+	unsigned long game;
+	size_t key;
+	double W, Wp, Wn; // deep-search winning chances behind the label (never a network input)
+};
 static std::vector<Sample> load(const std::string &p) {
 	std::ifstream f(p);
 	std::vector<Sample> v;
 	Sample s;
-	while (f >> s.y >> s.rule >> s.probe) {
+	while (f >> s.y >> s.rule >> s.probe >> s.game >> s.key >> s.W >> s.Wp >> s.Wn) {
 		for (float &z : s.x) f >> z;
-		nn::setProbe(s.x, s.probe);
+		f.ignore(1 << 20, '\n'); // the raw fields
 		v.push_back(s);
 	}
 	return v;
@@ -109,17 +132,49 @@ static void report(const char *name, const std::vector<Sample> &t, const std::fu
 	}
 	double f1 = 0;
 	for (int i = 0; i < 4; i++) f1 += 2.0 * tp[i] / std::max(1, np[i] + ny[i]) / 4;
-	printf("%-16s accuracy %.1f%%  macro-F1 %.3f\n", name, 100.0 * ok / t.size(), f1);
+	printf("\n%-18s accuracy %.1f%%  macro-F1 %.3f  (%zu positions)\n", name, 100.0 * ok / t.size(), f1, t.size());
+	static const char *N[] = {"allowed", "ignored", "missed", "positional"};
+	for (int i = 0; i < 4; i++) {
+		printf("  %-11s precision %.3f  recall %.3f  | ", N[i], (double)tp[i] / std::max(1, np[i]), (double)tp[i] / std::max(1, ny[i]));
+		for (int j = 0; j < 4; j++) {
+			int k = 0;
+			for (auto &s : t) k += s.y == i && pred(s) == j;
+			printf("%5d", k);
+		}
+		printf("\n");
+	}
+}
+
+// score the built-in weights on the games that were held out (game number ending in 0 or 1)
+static int evaluate(const std::string &file) {
+	std::vector<Sample> te;
+	std::set<size_t> seen;
+	for (auto &s : load(file))
+		if (s.game % 10 < 2 && seen.insert(s.key).second) te.push_back(s);
+	if (te.empty()) return 1;
+	report("old rules", te, [](const Sample &s) { return s.rule; });
+	report("network", te, [](const Sample &s) {
+		auto o = nn::trained().forward(s.x);
+		return (int)(std::max_element(o.begin(), o.end()) - o.begin());
+	});
+	report("shipped (guarded)", te, [](const Sample &s) { return nn::decide(nn::trained(), s.x, s.rule); });
+	return 0;
 }
 
 static int train(const std::string &testFile, const std::string &out, const std::vector<std::string> &files) {
 	std::vector<Sample> tr, te = load(testFile);
 	for (auto &p : files) for (auto &s : load(p)) tr.push_back(s);
 	if (tr.empty() || te.empty()) return 1;
+	// no position may be in both sets, and whole games go to validation
+	std::set<size_t> seen;
+	for (auto &s : te) seen.insert(s.key);
+	std::vector<Sample> val, fit;
+	for (auto &s : tr)
+		if (seen.insert(s.key).second) (s.game % 10 == 2 ? val : fit).push_back(s);
+	tr = fit;
+	if (tr.empty() || val.empty()) return 1;
 	std::mt19937 rng(7);
 	std::shuffle(tr.begin(), tr.end(), rng);
-	std::vector<Sample> val(tr.end() - tr.size() / 10, tr.end());
-	tr.resize(tr.size() - val.size());
 	printf("train %zu  validation %zu  test %zu\n", tr.size(), val.size(), te.size());
 
 	static nn::Net net, g, mo, ve, bestNet;
@@ -196,6 +251,7 @@ static int train(const std::string &testFile, const std::string &out, const std:
 int main(int argc, char **argv) {
 	if (argc >= 5 && std::string(argv[1]) == "gen")
 		return generate(std::stoul(argv[2]), std::stoi(argv[3]), argv[4], argc > 5 ? argv[5] : "stockfish");
+	if (argc == 3 && std::string(argv[1]) == "eval") return evaluate(argv[2]);
 	if (argc >= 5 && std::string(argv[1]) == "train") return train(argv[2], argv[3], {argv + 4, argv + argc});
 	std::cerr << "usage: train_coach gen|train ...\n";
 	return 1;

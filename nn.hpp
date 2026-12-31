@@ -155,10 +155,17 @@ inline bool supported(const Input &x, int cause) {
 	default: return !loses;                      // never call a material loss "positional"
 	}
 }
-inline int decide(const Net &net, const Input &x, int ruleCause) {
+// Below this probability the network counts as unsure and is ignored (chosen on validation data).
+constexpr float MIN_CONFIDENCE = 0.6f;
+// The network's answer, or -1 when it is unsure or the board does not support it.
+inline int verdict(const Net &net, const Input &x) {
 	const auto o = net.forward(x);
 	const int c = (int)(std::max_element(o.begin(), o.end()) - o.begin());
-	return supported(x, c) ? c : ruleCause;
+	return o[c] >= MIN_CONFIDENCE && supported(x, c) ? c : -1;
+}
+inline int decide(const Net &net, const Input &x, int ruleCause) {
+	const int c = verdict(net, x);
+	return c < 0 ? ruleCause : c;
 }
 
 } // namespace nn

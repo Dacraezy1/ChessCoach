@@ -22,6 +22,8 @@ inline std::string sparkline(const std::vector<double> &wpWhite) {
 inline void printReview(const Review &r, bool verbose) {
 	std::cout << " " << ui::bold(moveLabel(r)) << ui::bold(clsSymbol(r.cls)) << "  " << clsColor(r.cls) << ui::dim("   eval " + fmtEval(whitePov(r.sPlayed, r.mover))) << "\n";
 	std::cout << "   " << ui::bold(r.headline) << " " << r.happened << "\n";
+	if (!r.reason.empty()) std::cout << "   " << ui::bold("Why: ") << r.reason << "\n";
+	if (!r.threat.empty()) std::cout << "   " << ui::yellow("Watch out: ") << r.threat << "\n";
 	if (!r.instead.empty()) std::cout << "   " << ui::green("Play this instead: ") << r.instead << "\n";
 	if (!r.remember.empty()) std::cout << "   " << ui::blue("Remember: ") << r.remember << "\n";
 	if (!verbose) return; // --all shows the full explanation

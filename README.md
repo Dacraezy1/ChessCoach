@@ -134,8 +134,8 @@ Package it yourself with `scripts/package.sh deb|tar|rpm|arch` or `scripts/appim
 Update the number in `version.hpp`, then push a matching tag:
 
 ```sh
-git tag v2.5.0
-git push origin v2.5.0
+git tag v2.6.0
+git push origin v2.6.0
 ```
 
 GitHub Actions tests, builds and publishes all packages. A release is only published when every build succeeds.

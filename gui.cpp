@@ -1495,6 +1495,8 @@ class MainWindow : public QMainWindow {
 		h += "</div>";
 		h += "<p style='font-size:17px; margin-top:6px'><b>" + E(r.headline) + "</b></p>";
 		h += "<p style='font-size:15px'>" + E(r.happened) + "</p>";
+		if (!r.reason.empty()) h += "<p><b>Why:</b> " + E(r.reason) + "</p>";
+		if (!r.threat.empty()) h += "<p><b>Watch out:</b> " + E(r.threat) + "</p>";
 		if (!r.instead.empty()) h += cssBox("#1f3129", "<b style='color:#8cc152'>Play this instead</b><br>" + E(r.instead));
 		if (!r.remember.empty()) h += cssBox("#2b2540", "<b style='color:#b79cf0'>Remember</b><br>" + E(r.remember));
 		if (bad && !r.best.null()) {

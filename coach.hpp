@@ -172,7 +172,7 @@ struct Review {
 	std::vector<std::string> theoryMoves;
 	Position before;
 	// the plain-language short version (talk.hpp)
-	std::string headline, happened, instead, remember;
+	std::string headline, happened, reason, threat, instead, remember; // reason and threat: mistakes only
 	double accuracy() const { return (book || cls == CLS_BRILLIANT || cls == CLS_GREAT) ? 100.0 : moveAccuracy(drop); }
 };
 
@@ -278,7 +278,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 		bool keyDone = false;
 		if (afterLine.pv.size() >= 2 && findLegal(A, afterLine.pv[0], km)) {
 			Position A2 = A.after(km);
-			if (findLegal(A2, afterLine.pv[1], kr) && kr.to == km.to && capturedType(A2, kr) != 0 && A.b[km.to] == 0) {
+			if (findLegal(A2, afterLine.pv[1], kr) && kr.to == km.to && capturedType(A2, kr) != 0 && A.b[km.to] == 0 && A2.attackersOf(km.to, mover).size() == 1) {
 				Y.push_back("The mate starts with the sacrifice " + A.san(km) + ": the only piece that can take it (" + pieceOn(A2, kr.from) + ") is dragged away from its post, and then the king has no defence.");
 				keyDone = true;
 			}
@@ -328,7 +328,7 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 				} else {
 					bool wasThreat = false;
 					for (auto &t : threatsNow) if (t.kind == "win" && t.target == om.to) wasThreat = true;
-					bool lostDefender = !P.attackersOf(om.to, mover).empty() && defs.empty();
+					bool lostDefender = contains(P.attackersOf(om.to, mover), r.m.from) && defs.empty(); // the moved piece really was a guard
 					if (lostPts > seeVal(capT) + 1) r.summary = "This move costs " + matWords(lostPts) + ": " + opp + " starts by winning the " + pieceName(capT) + " on " + sqName(om.to) + " and more follows.";
 					else r.summary = std::string("This move leaves ") + v.P + " " + pieceName(capT) + " " + (defended ? "without enough protection" : "with no protection") + " - it costs " + matWords(lostPts) + ".";
 					if (wasThreat) {
@@ -376,7 +376,9 @@ inline void explainMistake(Review &r, const Position &P, const Line &bestLine, c
 	// 4. a missed tactic
 	if (haveBest && lostVsBest >= need && netBest > netPlayed) {
 		auto d = firstN(describeMove(P, r.best), 3);
-		r.summary = "A tactic was available: " + r.bestSan + " wins " + matWords(netBest - std::min(netPlayed, 0)) + ".";
+		// say "wins" only for material the line really gains; otherwise it only avoids a loss
+		r.summary = netBest > 0 ? "A tactic was available: " + r.bestSan + " wins " + matWords(netBest) + "."
+		                        : r.bestSan + " was available, and it keeps " + matWords(lostVsBest) + " that " + r.san + " gives up.";
 		W.push_back(cap(v.P) + " opportunity: " + r.bestSan + (d.empty() ? " wins material." : " - it " + joinAnd(d) + "."));
 		Y.push_back("Here is the idea: " + (beg ? sayLine(P, bestLine.pv, 3, v.you ? mover : -1) : pvLine(P, bestLine.pv, pvLen) + "."));
 		Y.push_back("Instead " + r.san + " lets the chance pass, and it may not come back.");
@@ -468,8 +470,8 @@ inline void judgeCause(Review &r, const Position &P, const Line &best, const Lin
 	nn::setProbe(x, nn::probeCause(P, best.pv, passed.pv[0], after.pv[0], wb, wp, 100 - winPct(passed.score)));
 	const bool material = r.theme == "hung_piece" || r.theme == "bad_trade";
 	const int rule = material || r.theme == "allowed_tactic" ? nn::ALLOWED : r.theme == "ignored_threat" ? nn::IGNORED : r.theme == "missed_tactic" ? nn::MISSED : nn::POSITIONAL;
-	const int c = nn::decide(nn::trained(), x, rule);
-	if (!nn::supported(x, c)) return; // the rules keep their verdict and we add nothing
+	const int c = nn::verdict(nn::trained(), x);
+	if (c < 0) return; // unsure or unsupported: the rules keep their verdict and we add nothing
 	Move old;
 	if (c == nn::IGNORED) {
 		if (!findLegal(N, after.pv[0], old)) return;
@@ -712,7 +714,7 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 	r.terms = termsIn(r.lines);
 	{
 		CoachTalk t = coachTalk(r, v);
-		r.headline = t.headline; r.happened = t.happened; r.instead = t.instead; r.remember = t.remember;
+		r.headline = t.headline; r.happened = t.happened; r.reason = t.reason; r.threat = t.threat; r.instead = t.instead; r.remember = t.remember;
 	}
 	return r;
 }

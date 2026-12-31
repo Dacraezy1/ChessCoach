@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.6.0
+
+### Clearer mistake explanations
+* The short review now says **why** the move is a problem, and points out a threat that was already there and
+  was left in place. Advanced players also get the line to calculate.
+* Fixed: "the piece you just moved was protecting..." could be said about a piece that was not the guard.
+* Fixed: a mating sacrifice could claim that only one piece was able to take it.
+* Fixed: a missed tactic could overstate how much material it won.
+
+### Neural network
+* Same network and weights as 2.5.0. Retraining on new data did not give a measurable improvement.
+* The network now stays silent when its probability is below 60%. On validation data this raised the share of
+  its stated causes that matched deeper engine tests from 87.9% to 88.8%, and it speaks slightly less often.
+  The trade-off: on the depth-10 test set the overall result went from 79.3% to 78.7% (75.2% to 75.0% at depth 15).
+* At the app's own search depth, the 2.5.0 network matched depth-13 engine labels on 75% of 847 mistakes with its
+  safety checks. It is weakest on positional mistakes. See `docs/NN_EVALUATION.md`.
+* The training tool now splits by game, removes duplicate positions and prints precision, recall and a confusion matrix.
+
 ## 2.5.0
 
 ### Neural network coach
