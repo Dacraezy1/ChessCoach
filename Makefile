@@ -10,7 +10,7 @@ ifeq ($(OS),Windows_NT)
 GUI_LDFLAGS = -mwindows
 endif
 
-CORE = version.hpp plain.hpp talk.hpp board.hpp uci.hpp tactics.hpp teach.hpp book.hpp knowledge.hpp coach.hpp
+CORE = nn.hpp nn_weights.hpp version.hpp plain.hpp talk.hpp board.hpp uci.hpp tactics.hpp teach.hpp book.hpp knowledge.hpp coach.hpp
 LEARN = generator.hpp puzzles.hpp puzzles_data.hpp quiz.hpp lessons.hpp progress.hpp ask.hpp mastery.hpp drills.hpp
 GUI = gui.cpp widgets.hpp learn_tabs.hpp theme.hpp tree.hpp import.hpp
 
@@ -27,6 +27,7 @@ tests/bin:
 	mkdir -p tests/bin
 
 test: tests/bin
+	$(CXX) $(CXXFLAGS) -UNDEBUG -o tests/bin/test_nn tests/test_nn.cpp && tests/bin/test_nn
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_v24 tests/test_v24.cpp && STOCKFISH=$(STOCKFISH) tests/bin/test_v24
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_threats tests/test_threats.cpp && tests/bin/test_threats
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_rules tests/test_rules.cpp
@@ -49,6 +50,7 @@ clean:
 
 # engine-free tests (used where Stockfish is not installed)
 test-core: tests/bin
+	$(CXX) $(CXXFLAGS) -UNDEBUG -o tests/bin/test_nn tests/test_nn.cpp && tests/bin/test_nn
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_threats tests/test_threats.cpp && tests/bin/test_threats
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_rules tests/test_rules.cpp && tests/bin/test_rules
 	$(CXX) $(CXXFLAGS) -o tests/bin/test_content tests/test_content.cpp && tests/bin/test_content

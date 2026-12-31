@@ -15,6 +15,7 @@
 #include <iostream>
 
 #include "book.hpp"
+#include "nn_weights.hpp"
 #include "knowledge.hpp"
 #include "plain.hpp"
 #include "tactics.hpp"
@@ -165,6 +166,7 @@ struct Review {
 	std::vector<std::string> betterWalk, punishWalk;
 	std::vector<CompareRow> compare;
 	// opening book
+	std::string cause;                       // the neural network's "main problem" sentence
 	bool book = false, leftBook = false;
 	std::string openingName, eco, openingIdea;
 	std::vector<std::string> theoryMoves;
@@ -454,8 +456,42 @@ inline void explainGoodMove(Review &r, const Position &P, const Voice &v, int re
 	}
 }
 
+// ------------------------------------------- why was it a mistake? (neural network)
+// `passed` is the engine's view of the position had the mover skipped the turn.
+inline void judgeCause(Review &r, const Position &P, const Line &best, const Line &after, const Line &passed, const Voice &v) {
+	const Position A = P.after(r.m), N = asIfToMove(P, 1 - P.stm);
+	Move reply;
+	if (r.theme == "missed_mate" || r.theme == "allowed_mate" || r.sBest.mate || r.sPlayed.mate) return;
+	if (passed.pv.empty() || after.pv.empty() || !findLegal(A, after.pv[0], reply)) return;
+	const double wb = r.wpBest, wp = r.wpPlayed;
+	auto x = nn::features(P, r.m, best.pv, after.pv, wb, wp);
+	nn::setProbe(x, nn::probeCause(P, best.pv, passed.pv[0], after.pv[0], wb, wp, 100 - winPct(passed.score)));
+	const bool material = r.theme == "hung_piece" || r.theme == "bad_trade";
+	const int rule = material || r.theme == "allowed_tactic" ? nn::ALLOWED : r.theme == "ignored_threat" ? nn::IGNORED : r.theme == "missed_tactic" ? nn::MISSED : nn::POSITIONAL;
+	const int c = nn::decide(nn::trained(), x, rule);
+	if (!nn::supported(x, c)) return; // the rules keep their verdict and we add nothing
+	Move old;
+	if (c == nn::IGNORED) {
+		if (!findLegal(N, after.pv[0], old)) return;
+		r.theme = "ignored_threat";
+		r.cause = "The main problem was there before this move: " + v.O + " already had " + sayMove(N, old) + " in mind, and " + r.san + " did not stop it.";
+	} else if (c == nn::ALLOWED) {
+		if (!material) r.theme = "allowed_tactic";
+		r.cause = "The main problem is what this move allows: " + sayMove(A, reply) + ".";
+	} else if (c == nn::MISSED) {
+		if (r.best.null()) return;
+		r.theme = "missed_tactic";
+		r.cause = "The main problem is the chance that was passed up: " + sayMove(P, r.best) + ".";
+	} else {
+		if (rule != nn::POSITIONAL) r.theme = "positional";
+		r.cause = "No single threat or missed win explains this one. The better move simply leaves a stronger position.";
+	}
+	r.why.insert(r.why.begin(), r.cause);
+	r.lesson = lessonFor(r.theme);
+}
+
 // ------------------------------------------------------- the main entry
-inline Review reviewMove(const Position &P, const Move &m, const Analysis &before, const Analysis &after, const Voice &v, const ReviewCtx &ctx = ReviewCtx{}) {
+inline Review reviewMove(const Position &P, const Move &m, const Analysis &before, const Analysis &after, const Voice &v, const ReviewCtx &ctx = ReviewCtx{}, const Analysis *passed = nullptr) {
 	Review r;
 	r.before = P;
 	r.mover = P.stm;
@@ -589,6 +625,7 @@ inline Review reviewMove(const Position &P, const Move &m, const Analysis &befor
 	bool bad = isBadCls(cls);
 	if (bad) {
 		explainMistake(r, P, bl, al, v);
+		if (passed && !passed->lines.empty() && !P.inCheck()) judgeCause(r, P, bl, al, passed->lines[0], v);
 		// Miss: a win of material or a mate was there, and the move did not otherwise wreck the position
 		if ((r.theme == "missed_mate" || r.theme == "missed_tactic") && r.wpPlayed >= 35) r.cls = cls = CLS_MISS;
 	} else {
@@ -703,6 +740,10 @@ inline Review reviewOne(const Position &P, const Move &m, const AnalyseFn &an, i
 		Review r2 = reviewMove(P, m, an(P, d2, 3), an(A, d2, 3), v, ctx);
 		r2.confirmed = true;
 		r = r2;
+	}
+	if (isBadCls(r.cls) && !P.inCheck()) { // one extra search, only for mistakes
+		const Analysis passed = an(asIfToMove(P, 1 - P.stm), depth, 1);
+		r = reviewMove(P, m, an(P, depth, 3), an(A, depth, 3), v, ctx, &passed);
 	}
 	return r;
 }

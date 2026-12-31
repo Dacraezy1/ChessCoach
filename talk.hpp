@@ -78,6 +78,7 @@ inline CoachTalk coachTalk(const Review &r, const Voice &v) {
 		}
 		const std::string before = chanceWords(r.wpBest), now = chanceWords(r.wpPlayed);
 		if (before != now) t.happened += " In short: " + (you ? std::string("you were ") : v.S + " was ") + before + ", and now " + (you ? "you are " : v.S + " is ") + now + ".";
+		if (r.theme == "ignored_threat" && !r.cause.empty()) t.happened += " " + r.cause;
 	} else {
 		auto d = describeMove(P, r.m);
 		if (mate) t.happened = "The king is attacked and has no way out.";
